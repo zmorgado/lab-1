@@ -17,13 +17,13 @@ import functools
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Final, Protocol
+from typing import Any, Final
 from urllib.parse import parse_qs, urlparse
 
 from .ast_subtrees import SnippetShape, Subtree, UnparseableSource, analyze_snippet, isolate
 from .github import GitHubClient, GitHubError, RateLimit
 from .ast_grep_tags import SUPPORTED_LANGUAGES, Tiers, extract_tags
-from .llm_tags import KINDS, LlmTagError, TagSet
+from .llm import KINDS, LlmError, TagExtractor, TagSet
 from .query import SearchQuery, build_query
 from .tag_selection import QUERY_TIERS, PoolTag, select
 from .results import (
@@ -60,12 +60,8 @@ UNIXCODER_MODEL: Final = "microsoft/unixcoder-base"
 Ranker = Callable[[str, list[str]], list[float]]
 
 
-class TagExtractor(Protocol):
-    async def extract(self, source: str, *, language: str | None = None, tiers: Tiers | None = None) -> TagSet: ...
-
-
 class SearchError(Exception):
-    """El pedido no se puede buscar. Lleva status y body como LlmTagError."""
+    """El pedido no se puede buscar. Lleva status y body como LlmError."""
 
     status_code = 422
 
@@ -195,7 +191,7 @@ async def preview(
     source: str,
     language: str,
     *,
-    llm: TagExtractor,
+    llm: TagExtractor | None = None,
     tags: Sequence[SelectedTag] | None = None,
 ) -> QueryPlan:
     """Las etapas 1 y 2 solas: el pool de tags y las queries que correria
@@ -228,7 +224,7 @@ async def search(
     source: str,
     language: str,
     *,
-    llm: TagExtractor,
+    llm: TagExtractor | None = None,
     rank: Ranker,
     max_results: int = DEFAULT_MAX_RESULTS,
     tags: Sequence[SelectedTag] | None = None,
@@ -462,12 +458,14 @@ async def _run_queries(
 
 
 async def _llm_tags(
-    llm: TagExtractor, source: str, language: str, tiers: Tiers
+    llm: TagExtractor | None, source: str, language: str, tiers: Tiers
 ) -> tuple[TagSet | None, str | None]:
-    # El LLM es un complemento: si falla, la corrida sigue con el grep
+    # El LLM es un complemento: si no esta o falla, la corrida sigue con el grep
+    if llm is None:
+        return None, None
     try:
-        return await llm.extract(source, language=language, tiers=tiers), None
-    except LlmTagError as error:
+        return await llm.extract_tags(source, language=language, tiers=tiers), None
+    except LlmError as error:
         return None, error.code
 
 

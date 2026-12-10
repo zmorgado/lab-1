@@ -1,0 +1,29 @@
+# Snippet Search
+
+Domain glossary for `lab-1`: finding functionally similar public Python code on GitHub from a pasted snippet.
+
+## Language
+
+**Snippet**:
+The raw source code pasted or attached by the user, preserved with its original indentation as the search target.
+_Avoid_: Input string, query text
+
+**Seed Tags**:
+Deterministic search terms extracted locally from the snippet's syntax tree (or text-scan fallback) in three tiers: `apis`, `structures`, and `domain`.
+_Avoid_: Grep tags, raw keywords
+
+**Tag Set**:
+The deduplicated, capped list of semantic search tags produced for a snippet, each assigned a query kind (`syntactic`, `conceptual`, `paradigm`) and origin (`seed` or `llm`).
+_Avoid_: Model tags, keyword list
+
+**Tag Pool**:
+The weighted list of up to 20 candidate tags combining the Tag Set and discarded Seed Tags for user review before searching.
+_Avoid_: Tag dictionary, tag cache
+
+**Candidate Subtree**:
+A complete top-level function or method isolated from a public GitHub file that matches the snippet's construct category, at least one anchor, and length bounds.
+_Avoid_: Code chunk, search hit
+
+**Result Explanation**:
+A concise comparison of a ranked Candidate Subtree against the Snippet—stating its value, an optional improvement suggestion, and up to three highlighted file-line ranges.
+_Avoid_: Result summary, code review

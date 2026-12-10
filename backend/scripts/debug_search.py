@@ -7,7 +7,7 @@ breakpoint in pipeline.search and launch this file.
 
 Credentials come from the environment or backend/.env, like the service:
 GITHUB_TOKEN (or a logged-in 'gh') and GEMINI_API_KEY. Without the Gemini key the
-run still works, and the LLM reports llm_unavailable.
+run still works, and the LLM reports llm_not_configured.
 
 Usage (from backend/):
     PYTHONPATH=src uv run python scripts/debug_search.py [snippet_file.py]
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from snippet_search.config import load_settings
 from snippet_search.github import GitHubClient
-from snippet_search.llm_tags import GeminiTagService
+from snippet_search.llm import GeminiClient
 from snippet_search.pipeline import search, unixcoder_rank
 
 # ~~El ejemplo de docs/research/solution-schematics-v2.md.~~ Raw: el '\r\n' de un
@@ -123,7 +123,7 @@ async def main(source: str) -> None:
     if not settings.gemini_api_key:
         print("GEMINI_API_KEY is not set: the run goes on with grep tags only.\n")
 
-    async with GitHubClient(settings) as github, GeminiTagService(settings) as llm:
+    async with GitHubClient(settings) as github, GeminiClient(settings) as llm:
         outcome = await search(github, source, "python", llm=llm, rank=unixcoder_rank)
 
     for run in outcome.queries:

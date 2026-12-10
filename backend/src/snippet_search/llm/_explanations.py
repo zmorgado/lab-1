@@ -1,20 +1,14 @@
-"""Explicaciones de resultados (#43): que aporta cada resultado al lado del
-snippet pegado, y que se podria traer de el.
+"""Reglas puras de explicaciones de resultados (#43): prompt, schema y limpieza.
 
-Un solo llamado al Gemini de los tags (#7) para todos los resultados juntos.
-Por resultado: su valor, una sugerencia para enriquecer el snippet y las lineas
-mas interesantes, que la pagina subraya. Corre despues de /api/search y no
-adentro: los resultados no esperan al modelo, y si el modelo falla la busqueda
-igual sale.
+No sabe de HTTP ni de Settings: numera cada candidato por lineas enteras y
+recorta los subrayados al rango que realmente vio el modelo.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
-
-from .llm_tags import ERROR_EMPTY_SOURCE, MAX_SOURCE_CHARS, LlmTagError
+from typing import Any, Final
 
 # Diez subarboles largos no tienen que llenar el prompt
 MAX_CANDIDATE_CHARS: Final = 4_000
@@ -22,7 +16,7 @@ MAX_CANDIDATE_CHARS: Final = 4_000
 # Pocas lineas subrayadas por resultado: si se subraya todo, no se subraya nada
 MAX_HIGHLIGHTS: Final = 3
 
-_SYSTEM_INSTRUCTION: Final = """\
+SYSTEM_INSTRUCTION: Final = """\
 You review code search results for a programmer. They pasted a code snippet,
 and a search found candidate pieces of code on GitHub, ranked by how close
 their embeddings are to the snippet (rank 1 is the closest). Each candidate's
@@ -54,7 +48,7 @@ Rules:
   object.\
 """
 
-_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
+RESPONSE_SCHEMA: Final[dict[str, Any]] = {
     "type": "OBJECT",
     "properties": {
         "explanations": {
@@ -87,13 +81,6 @@ _RESPONSE_SCHEMA: Final[dict[str, Any]] = {
 }
 
 
-class JsonModel(Protocol):
-    """Lo unico que se le pide al servicio de tags (#7): un llamado con payload
-    propio que devuelve el JSON del modelo."""
-
-    async def generate(self, payload: dict[str, Any]) -> dict[str, Any]: ...
-
-
 @dataclass(frozen=True)
 class ExplainItem:
     """Un resultado de /api/search, con lo minimo para explicarlo."""
@@ -119,64 +106,25 @@ class Explanation:
     highlights: tuple[tuple[int, int], ...]
 
 
-async def explain(
-    llm: JsonModel, source: str, items: Sequence[ExplainItem]
-) -> dict[int, Explanation]:
-    """Snippet y resultados -> una explicacion por puesto.
-
-    Puede faltar alguna: el modelo no siempre contesta por todos, y lo que
-    falta no se inventa.
-    """
-    if not source.strip():
-        raise LlmTagError("Empty source: nothing to compare with.", code=ERROR_EMPTY_SOURCE)
-
+def build_prompt(
+    source: str, items: Sequence[ExplainItem]
+) -> tuple[str, dict[int, tuple[int, int]]]:
+    """Arma el prompt numerado y devuelve el rango de lineas visto por puesto."""
     numbered = {item.rank: _numbered(item) for item in items}
     candidates = "\n\n".join(
         f"--- rank {item.rank}: {item.name} in {item.repo}/{item.path} ---\n"
         f"{numbered[item.rank][0]}"
         for item in items
     )
-    data = await llm.generate(
-        {
-            "systemInstruction": {"parts": [{"text": _SYSTEM_INSTRUCTION}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "text": f"Snippet:\n\n{source[:MAX_SOURCE_CHARS]}\n\n"
-                            f"Candidates:\n\n{candidates}"
-                        }
-                    ],
-                }
-            ],
-            "generationConfig": {
-                # Igual que los tags: dos corridas iguales dan el mismo texto
-                "temperature": 0.0,
-                "responseMimeType": "application/json",
-                "responseSchema": _RESPONSE_SCHEMA,
-            },
-        }
-    )
     spans = {rank: (first, last) for rank, (_, first, last) in numbered.items()}
-    return _clean(data.get("explanations"), spans)
+    return f"Snippet:\n\n{source}\n\nCandidates:\n\n{candidates}", spans
 
 
-def _numbered(item: ExplainItem) -> tuple[str, int, int]:
-    """El codigo con los numeros de linea del archivo, cortado por lineas
-    enteras, y el rango que vio el modelo."""
-    lines: list[str] = []
-    used = 0
-    for offset, line in enumerate(item.code.splitlines()):
-        used += len(line) + 1
-        if used > MAX_CANDIDATE_CHARS and lines:
-            break
-        lines.append(f"{item.start_line + offset:>5} | {line}")
-    return "\n".join(lines), item.start_line, item.start_line + len(lines) - 1
-
-
-def _clean(raw: Any, spans: dict[int, tuple[int, int]]) -> dict[int, Explanation]:
-    # Solo puestos que se pidieron, uno por puesto, con un valor que no este vacio
+def parse_explanations(
+    data: dict[str, Any], spans: dict[int, tuple[int, int]]
+) -> dict[int, Explanation]:
+    """Solo puestos que se pidieron, uno por puesto, con un valor que no este vacio."""
+    raw = data.get("explanations")
     notes: dict[int, Explanation] = {}
     for item in raw if isinstance(raw, list) else ():
         if not isinstance(item, dict):
@@ -192,6 +140,19 @@ def _clean(raw: Any, spans: dict[int, tuple[int, int]]) -> dict[int, Explanation
             highlights=_highlights(item.get("highlights"), *spans[rank]),
         )
     return notes
+
+
+def _numbered(item: ExplainItem) -> tuple[str, int, int]:
+    """El codigo con los numeros de linea del archivo, cortado por lineas
+    enteras, y el rango que vio el modelo."""
+    lines: list[str] = []
+    used = 0
+    for offset, line in enumerate(item.code.splitlines()):
+        used += len(line) + 1
+        if used > MAX_CANDIDATE_CHARS and lines:
+            break
+        lines.append(f"{item.start_line + offset:>5} | {line}")
+    return "\n".join(lines), item.start_line, item.start_line + len(lines) - 1
 
 
 def _highlights(raw: Any, first: int, last: int) -> tuple[tuple[int, int], ...]:

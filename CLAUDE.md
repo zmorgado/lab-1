@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `main` carries everything: the design sources plus the code. Two codebases sit side by side, with separate toolchains:
 
 - **`frontend/`** — the React + TypeScript + Vite frontend (`src/`, `package.json`, pnpm).
-- **`backend/`** — the Python service (`pyproject.toml`, uv). It will hold the whole pipeline: proxy, tag extraction, AST stage and embeddings. So far, in `src/snippet_search/`: the proxy from #3, the LLM tags from #7, the grep tags, query building and pipeline from #4, the tag pool the user edits from #22 in `tag_selection.py`, the UniXcoder embedding stage from #21 in `embeddings/`, the AST stage from #20 in `ast_subtrees.py`, which also wired every stage into one run behind `POST /api/search`, the ranked result list from #8 in `results.py`, and the model's explanation of each result from #43 in `result_explanations.py`.
+- **`backend/`** — the Python service (`pyproject.toml`, uv). It will hold the whole pipeline: proxy, tag extraction, AST stage and embeddings. So far, in `src/snippet_search/`: the proxy from #3, the LLM tags (#7) and result explanations (#43) behind `GeminiClient` in `llm/`, the grep tags, query building and pipeline from #4, the tag pool the user edits from #22 in `tag_selection.py`, the UniXcoder embedding stage from #21 in `embeddings/`, the AST stage from #20 in `ast_subtrees.py`, which also wired every stage into one run behind `POST /api/search`, the ranked result list from #8 in `results.py`, and the shared Pydantic schemas in `models.py`.
 - **`docs/research/`** — the design sources: `multiple-snippet-sorting-solution.md`, `unixcoder-verificacion.md`, the reference PDFs (described in `docs/research/README.md`), `discussion.txt`, `tests.md` and the `generacion-de-tags-query.py` sketch. Committed sources, not generated output — cite them rather than re-deriving.
 - **`docs/diagrams/`** — the architecture diagram (`lab-1.architecture.html`, generated from `lab-1.architecture.json`).
 - **`docs/agents/`** — how agent skills should use this repo's tracker, labels and domain docs.
@@ -16,7 +16,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 The layout was settled in #30, after frontend and backend grew into one repo without a plan. The package is **`snippet_search`**, because it holds the whole pipeline, not just the proxy:
 
-- **A stage is a flat module** in `src/snippet_search/` (`github.py`, `llm_tags.py`, ...). It gets a subpackage only when it spans several files, as `embeddings/` does: the vendored `unixcoder.py` plus the scoring.
+- **A stage is a flat module** in `src/snippet_search/` (`github.py`, `ast_grep_tags.py`, ...). It gets a subpackage only when it spans several files, as `llm/` and `embeddings/` do.
 - **`backend/tests/` is pytest only.** Manual runners and their inputs go in `backend/scripts/`, like the UniXcoder `tester.py`.
 - **New code goes into the package**, not into a new top-level folder or a second package.
 
@@ -120,4 +120,4 @@ The five canonical roles, each label string equal to its name. See `docs/agents/
 
 ### Domain docs
 
-Single-context: `CONTEXT.md` and `docs/adr/` at the repo root. Neither exists yet. See `docs/agents/domain.md`.
+Single-context: `CONTEXT.md` at the repo root (`docs/adr/` does not exist yet). See `docs/agents/domain.md`.

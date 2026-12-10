@@ -1,8 +1,8 @@
-"""Lado HTTP de la busqueda (#4, #8, #38, #43): los requests y las respuestas
-de /api/search, de su preview de tags y de las explicaciones de sus resultados.
+"""Modelos de entrada y salida de la aplicacion (#4, #7, #8, #38, #43).
 
-Las rutas se cuelgan en `create_app()`; el pipeline vive en `pipeline.py` y no
-sabe de HTTP.
+Reune en un solo lugar todos los esquemas Pydantic del servicio, sin importar
+FastAPI, para que tanto la app HTTP como un futuro servidor MCP compartan los
+mismos contratos tipados.
 """
 
 from __future__ import annotations
@@ -11,10 +11,35 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .llm import ExplainItem
 from .pipeline import MAX_EMBEDDED_SUBTREES, TAG_KINDS, SelectedTag
-from .result_explanations import ExplainItem
 from .results import DEFAULT_MAX_RESULTS
-from .tags_api import TagItem
+
+# --- tags (#7) ---------------------------------------------------------------
+
+
+class TagsRequest(BaseModel):
+    source: str = Field(description="The pasted snippet, as text")
+    language: str | None = Field(
+        default=None,
+        description="Optional, GitHub's spelling ('Python'). Saves the model inferring it",
+    )
+
+
+class TagItem(BaseModel):
+    tag: str
+    kind: str = Field(description="The query it feeds (#19): syntactic, conceptual or paradigm")
+    source: str = Field(
+        description="'seed' if it was among the AST tiers, 'llm' if the model added it"
+    )
+
+
+class TagsResponse(BaseModel):
+    language: str | None
+    tags: list[TagItem] = Field(description="Most relevant first")
+
+
+# --- busqueda y preview (#4, #8, #38) ----------------------------------------
 
 
 class TagIn(BaseModel):
@@ -50,15 +75,13 @@ class SearchRequest(PreviewRequest):
     )
 
 
-# --- preview -----------------------------------------------------------------
-# Espeja QueryPlan.as_preview(): lo que ve el usuario antes de buscar (#38)
-
-
 class PoolTagOut(BaseModel):
     tag: str
     kind: str = Field(description="The query it feeds")
     source: str = Field(description="'seed' from the AST, 'llm' from the model")
-    selected: bool = Field(description="Whether it goes into the queries unless the user changes it")
+    selected: bool = Field(
+        description="Whether it goes into the queries unless the user changes it"
+    )
 
 
 class PreviewQueryOut(BaseModel):
@@ -81,11 +104,6 @@ class PreviewResponse(BaseModel):
     is_fallback: bool = Field(
         description="The snippet didn't parse, so the regex extracted the AST tags"
     )
-
-
-# --- respuesta ---------------------------------------------------------------
-# Espeja SearchOutcome.as_dict(): es el contrato contra el que programa el
-# frontend (#19, #23), asi que aparece tipado en /openapi.json (#35)
 
 
 class QueryOut(BaseModel):
@@ -155,8 +173,6 @@ class SearchResponse(BaseModel):
 
 
 # --- explicaciones (#43) -----------------------------------------------------
-# Despues de /api/search: el frontend devuelve el snippet y los resultados que
-# ya tiene, asi el backend no guarda nada entre los dos llamados
 
 
 class ExplainItemIn(BaseModel):
@@ -188,7 +204,9 @@ class ExplanationOut(BaseModel):
     rank: int
     value: str = Field(description="What it offers next to the snippet; code names in backticks")
     suggestion: str = Field(description="What to bring into the snippet; empty if nothing")
-    highlights: list[HighlightOut] = Field(description="The most interesting lines, at most 3 ranges")
+    highlights: list[HighlightOut] = Field(
+        description="The most interesting lines, at most 3 ranges"
+    )
 
 
 class ExplainResponse(BaseModel):
