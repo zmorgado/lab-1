@@ -83,7 +83,7 @@ class Settings:
     github_token: str = field(repr=False)
     github_api_url: str = DEFAULT_GITHUB_API_URL
     # Opcional: el LLM es un complemento del grep (#1). Sin key el servicio
-    # arranca igual y /api/tags contesta llm_unavailable (#7)
+    # arranca igual y el modulo LLM contesta llm_not_configured (#7)
     gemini_api_key: str | None = field(default=None, repr=False)
     gemini_model: str = DEFAULT_GEMINI_MODEL
 

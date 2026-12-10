@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from .ast_grep_tags import Tiers
-from .llm_tags import KIND_CONCEPTUAL, KIND_PARADIGM, KIND_SYNTACTIC, KINDS, SOURCE_SEED, TagSet
+from .llm import KIND_CONCEPTUAL, KIND_PARADIGM, KIND_SYNTACTIC, KINDS, SOURCE_SEED, TagSet
 from .query import SearchQuery, build_query
 
 # La unica query cuando el LLM no esta: sale de los tiers del AST (#1)

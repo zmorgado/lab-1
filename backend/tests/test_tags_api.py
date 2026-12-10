@@ -15,14 +15,16 @@ import respx
 from fastapi.testclient import TestClient
 
 from snippet_search.app import create_app
-from snippet_search.llm_tags import (
+from snippet_search.llm import (
     ERROR_EMPTY_SOURCE,
+    ERROR_LLM_AUTH,
     ERROR_LLM_NOT_CONFIGURED,
     ERROR_LLM_QUOTA,
+    ERROR_LLM_UNAVAILABLE,
 )
 
 from conftest import SETTINGS as BASE_SETTINGS
-from test_llm_tags import MODEL_TAGS, SNIPPET
+from test_llm import MODEL_TAGS, SNIPPET
 
 SETTINGS = replace(BASE_SETTINGS, gemini_api_key="test-key")
 # Con el modelo de los settings: cambiar el default no rompe los tests
@@ -122,6 +124,32 @@ def test_without_a_key_the_tags_endpoint_says_llm_not_configured() -> None:
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_code"),
+    [
+        (401, 502, ERROR_LLM_AUTH),
+        (429, 429, ERROR_LLM_QUOTA),
+        (500, 503, ERROR_LLM_UNAVAILABLE),
+    ],
+)
+def test_upstream_errors_map_to_http_status_with_grep_fallback(
+    client: TestClient, upstream_status: int, expected_status: int, expected_code: str
+) -> None:
+    respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(
+            upstream_status, json={"error": {"message": "upstream error"}}
+        )
+    )
+
+    response = client.post("/api/tags", json={"source": SNIPPET})
+
+    assert response.status_code == expected_status
+    body = response.json()
+    assert body["code"] == expected_code
+    assert body["fallback"] == "grep"
+
+
+@respx.mock
 def test_a_quota_error_forwards_retry_after(client: TestClient) -> None:
     respx.post(GEMINI_URL).mock(
         return_value=httpx.Response(
@@ -134,4 +162,3 @@ def test_a_quota_error_forwards_retry_after(client: TestClient) -> None:
     assert response.status_code == 429
     assert response.json()["code"] == ERROR_LLM_QUOTA
     assert response.headers["retry-after"] == "11"
-

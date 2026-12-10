@@ -7,7 +7,7 @@ armado a mano, como en test_pipeline.py.
 from dataclasses import replace
 
 from snippet_search.ast_grep_tags import extract_tags
-from snippet_search.llm_tags import (
+from snippet_search.llm import (
     KIND_CONCEPTUAL,
     KIND_PARADIGM,
     KIND_SYNTACTIC,

@@ -7,7 +7,7 @@ score, salen archivos y resultados. Sin red ni mocks.
 from __future__ import annotations
 
 from snippet_search.ast_subtrees import Subtree
-from snippet_search.llm_tags import KIND_CONCEPTUAL, KIND_SYNTACTIC
+from snippet_search.llm import KIND_CONCEPTUAL, KIND_SYNTACTIC
 from snippet_search.results import (
     Candidate,
     Location,

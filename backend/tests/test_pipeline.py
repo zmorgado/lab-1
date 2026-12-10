@@ -21,14 +21,14 @@ from snippet_search.github import (
     GitHubClient,
     GitHubError,
 )
-from snippet_search.llm_tags import (
+from snippet_search.llm import (
     ERROR_LLM_QUOTA,
     KIND_CONCEPTUAL,
     KIND_PARADIGM,
     KIND_SYNTACTIC,
     SOURCE_LLM,
     SOURCE_SEED,
-    LlmTagError,
+    LlmError,
     Tag,
     TagSet,
 )
@@ -114,12 +114,12 @@ def mock_contents(entry: dict, fixture: str) -> respx.Route:
 
 
 class StubLlm:
-    def __init__(self, tags: TagSet | None = None, error: LlmTagError | None = None) -> None:
+    def __init__(self, tags: TagSet | None = None, error: LlmError | None = None) -> None:
         self.tags = tags or TagSet()
         self.error = error
         self.tiers: Tiers | None = None
 
-    async def extract(
+    async def extract_tags(
         self, source: str, *, language: str | None = None, tiers: Tiers | None = None
     ) -> TagSet:
         self.tiers = tiers
@@ -339,7 +339,7 @@ async def test_if_every_query_fails_the_search_fails(github: GitHubClient) -> No
 async def test_a_failing_llm_leaves_the_run_on_grep_tags(github: GitHubClient) -> None:
     mock_search(SORTING)
     mock_contents(SORTING, "cpython_bisect")
-    llm = StubLlm(error=LlmTagError("quota", code=ERROR_LLM_QUOTA))
+    llm = StubLlm(error=LlmError("quota", code=ERROR_LLM_QUOTA))
 
     outcome = await search(github, INSERT_SORTED, "python", llm=llm, rank=StubRanker())
 
@@ -378,3 +378,16 @@ async def test_the_embedding_budget_keeps_the_best_anchored(
 
     assert len(rank.calls[0][1]) == 1
     assert outcome.rejected["budget"] == 3
+
+
+@respx.mock
+async def test_search_runs_without_an_llm_client(github: GitHubClient) -> None:
+    mock_search(SORTING)
+    mock_contents(SORTING, "cpython_bisect")
+
+    outcome = await search(github, INSERT_SORTED, "python", rank=StubRanker())
+
+    assert outcome.llm_error is None
+    assert outcome.llm_tags is None
+    assert [run.kind for run in outcome.queries] == [QUERY_TIERS]
+    assert len(outcome.results) == 4

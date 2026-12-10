@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from snippet_search.app import create_app
 
 from conftest import SEARCH_BODY, SETTINGS as BASE_SETTINGS
-from test_llm_tags import MODEL_TAGS, SNIPPET
+from test_llm import MODEL_TAGS, SNIPPET
 
 SETTINGS = replace(BASE_SETTINGS, gemini_api_key="test-key")
 GEMINI_URL = (
