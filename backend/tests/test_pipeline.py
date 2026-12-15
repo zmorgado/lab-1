@@ -32,7 +32,13 @@ from snippet_search.llm import (
     Tag,
     TagSet,
 )
-from snippet_search.pipeline import QUERY_TIERS, search
+from snippet_search.pipeline import (
+    QUERY_TIERS,
+    CandidateFile,
+    rank_candidates,
+    search,
+    warmup_ranker,
+)
 from snippet_search.results import Result
 
 from conftest import SETTINGS
@@ -391,3 +397,77 @@ async def test_search_runs_without_an_llm_client(github: GitHubClient) -> None:
     assert outcome.llm_tags is None
     assert [run.kind for run in outcome.queries] == [QUERY_TIERS]
     assert len(outcome.results) == 4
+
+
+async def test_rank_candidates_works_with_inline_code_and_no_github_client() -> None:
+    # Camino puro para MCP: codigo inline, cero red, cero token de GitHub
+    source = (FIXTURES / "cpython_bisect.py.txt").read_text(encoding="utf-8")
+    candidate = CandidateFile.from_location(
+        repo="example-org/sorting-utils",
+        path="lib/bisect.py",
+        html_url=f"https://github.com/example-org/sorting-utils/blob/{REF}/lib/bisect.py",
+        ref=REF,
+        code=source,
+    )
+    rank = StubRanker()
+
+    outcome = await rank_candidates(INSERT_SORTED, [candidate], rank=rank)
+
+    assert outcome.skipped == ()
+    assert {r.name for r in outcome.results} == {
+        "bisect_left", "bisect_right", "insort_left", "insort_right",
+    }
+    assert [r.rank for r in outcome.results] == [1, 2, 3, 4]
+    assert len(rank.calls) == 1
+
+
+@respx.mock
+async def test_rank_candidates_fetches_public_files_via_raw_github_without_auth() -> None:
+    content = (FIXTURES / "cpython_bisect.py.txt").read_bytes()
+    raw_ok = respx.get(
+        f"https://raw.githubusercontent.com/example-org/sorting-utils/{REF}/lib/bisect.py"
+    ).mock(return_value=httpx.Response(200, content=content))
+    respx.get(
+        f"https://raw.githubusercontent.com/example-org/gone/{REF}/lib/missing.py"
+    ).mock(return_value=httpx.Response(404, text="404: Not Found"))
+
+    candidates = [
+        CandidateFile.from_location(
+            repo="example-org/sorting-utils",
+            path="lib/bisect.py",
+            html_url=f"https://github.com/example-org/sorting-utils/blob/{REF}/lib/bisect.py",
+            ref=REF,
+        ),
+        CandidateFile.from_location(
+            repo="example-org/gone",
+            path="lib/missing.py",
+            html_url=f"https://github.com/example-org/gone/blob/{REF}/lib/missing.py",
+            ref=REF,
+        ),
+        CandidateFile.from_location(
+            repo="example-org/no-ref",
+            path="lib/unknown.py",
+            html_url="https://github.com/example-org/no-ref/blob/main/lib/unknown.py",
+        ),
+    ]
+
+    outcome = await rank_candidates(INSERT_SORTED, candidates, rank=StubRanker())
+
+    assert "authorization" not in raw_ok.calls.last.request.headers
+    assert {r.name for r in outcome.results} == {
+        "bisect_left", "bisect_right", "insort_left", "insort_right",
+    }
+    skipped_by_repo = {s.repo: s.reason for s in outcome.skipped}
+    assert skipped_by_repo == {
+        "example-org/gone": f"{ERROR_UPSTREAM_UNAVAILABLE}: {ERROR_MESSAGES[ERROR_UPSTREAM_UNAVAILABLE]}",
+        "example-org/no-ref": "the search result carries no ref to fetch",
+    }
+
+
+def test_warmup_ranker_loads_unixcoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    called = []
+    monkeypatch.setattr(pipeline, "_unixcoder", lambda: called.append(True))
+
+    warmup_ranker()
+
+    assert called == [True]

@@ -20,6 +20,10 @@ _Avoid_: Model tags, keyword list
 The weighted list of up to 20 candidate tags combining the Tag Set and discarded Seed Tags for user review before searching.
 _Avoid_: Tag dictionary, tag cache
 
+**Candidate File**:
+A public GitHub source file deduplicated by content `sha`, carrying its public locations and optional commit `ref` or inline code before subtree isolation.
+_Avoid_: Search item, raw hit
+
 **Candidate Subtree**:
 A complete top-level function or method isolated from a public GitHub file that matches the snippet's construct category, at least one anchor, and length bounds.
 _Avoid_: Code chunk, search hit

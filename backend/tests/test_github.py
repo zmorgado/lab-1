@@ -4,7 +4,16 @@ import httpx
 import pytest
 import respx
 
-from snippet_search.github import GitHubClient, GitHubError, RateLimit
+from snippet_search.config import MissingCredentialError, Settings
+from snippet_search.github import (
+    ERROR_CONTENT_UNUSABLE,
+    ERROR_UPSTREAM_UNAVAILABLE,
+    MAX_RAW_FILE_BYTES,
+    GitHubClient,
+    GitHubError,
+    RateLimit,
+    RawGitHubClient,
+)
 
 from conftest import RATE_LIMIT_HEADERS, SEARCH_BODY, SETTINGS
 
@@ -288,3 +297,71 @@ def test_the_fixtures_name_no_real_repositories() -> None:
 
     assert names, "SEARCH_BODY quedo sin items"
     assert all(name.startswith("example-org/") for name in names), names
+
+
+def test_github_client_requires_a_token() -> None:
+    with pytest.raises(MissingCredentialError):
+        GitHubClient(Settings(github_token=None))
+
+
+@respx.mock
+async def test_raw_github_client_fetches_public_file_without_auth() -> None:
+    route = respx.get(
+        "https://raw.githubusercontent.com/example-org/sorting-utils/main/lib/bisect.py"
+    ).mock(return_value=httpx.Response(200, content=b"def bisect_left():\n    pass\n"))
+
+    async with RawGitHubClient() as raw:
+        source = await raw.get_file_contents("example-org/sorting-utils", "lib/bisect.py", "main")
+
+    assert source == "def bisect_left():\n    pass\n"
+    assert "authorization" not in route.calls.last.request.headers
+
+
+@respx.mock
+async def test_raw_github_client_rejects_oversized_file() -> None:
+    respx.get("https://raw.githubusercontent.com/example-org/repo/main/big.py").mock(
+        return_value=httpx.Response(200, content=b"a" * (MAX_RAW_FILE_BYTES + 1))
+    )
+
+    async with RawGitHubClient() as raw:
+        with pytest.raises(GitHubError) as excinfo:
+            await raw.get_file_contents("example-org/repo", "big.py", "main")
+
+    assert excinfo.value.status_code == 413
+    assert excinfo.value.code == ERROR_CONTENT_UNUSABLE
+
+
+@respx.mock
+@pytest.mark.parametrize("payload", [b"\x00\x01\x02", b"\x89PNG\r\n\x1a\n\xff"])
+async def test_raw_github_client_rejects_binary_and_non_utf8(payload: bytes) -> None:
+    respx.get("https://raw.githubusercontent.com/example-org/repo/main/blob.bin").mock(
+        return_value=httpx.Response(200, content=payload)
+    )
+
+    async with RawGitHubClient() as raw:
+        with pytest.raises(GitHubError) as excinfo:
+            await raw.get_file_contents("example-org/repo", "blob.bin", "main")
+
+    assert excinfo.value.status_code == 415
+    assert excinfo.value.code == ERROR_CONTENT_UNUSABLE
+
+
+@respx.mock
+async def test_raw_github_client_maps_http_and_network_errors() -> None:
+    respx.get("https://raw.githubusercontent.com/example-org/repo/main/missing.py").mock(
+        return_value=httpx.Response(404, text="404: Not Found")
+    )
+    respx.get("https://raw.githubusercontent.com/example-org/repo/main/down.py").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+
+    async with RawGitHubClient() as raw:
+        with pytest.raises(GitHubError) as not_found:
+            await raw.get_file_contents("example-org/repo", "missing.py", "main")
+        with pytest.raises(GitHubError) as network:
+            await raw.get_file_contents("example-org/repo", "down.py", "main")
+
+    assert not_found.value.status_code == 404
+    assert not_found.value.code == ERROR_UPSTREAM_UNAVAILABLE
+    assert network.value.status_code == 502
+    assert network.value.code == ERROR_UPSTREAM_UNAVAILABLE

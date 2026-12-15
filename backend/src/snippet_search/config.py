@@ -79,8 +79,9 @@ def read_gh_cli_token() -> str | None:
 class Settings:
     """Configuracion del servicio resuelta al arranque."""
 
-    # repr=False para que el token no aparezca en un traceback ni en un log
-    github_token: str = field(repr=False)
+    # repr=False para que el token no aparezca en un traceback ni en un log.
+    # Opcional para el modo MCP sin credenciales; GitHubClient lo exige al instanciarse.
+    github_token: str | None = field(default=None, repr=False)
     github_api_url: str = DEFAULT_GITHUB_API_URL
     # Opcional: el LLM es un complemento del grep (#1). Sin key el servicio
     # arranca igual y el modulo LLM contesta llm_not_configured (#7)
@@ -89,12 +90,18 @@ class Settings:
 
 
 def load_settings(
-    environ: Mapping[str, str] | None = None, env_file: Path | None = None
+    environ: Mapping[str, str] | None = None,
+    env_file: Path | None = None,
+    *,
+    require_github_token: bool = True,
 ) -> Settings:
     """Arma los Settings desde el entorno, con backend/.env como respaldo.
 
     Recibe el mapping por parametro (y no lee os.environ directo) para que los
     tests puedan pasar un entorno armado sin tocar el proceso.
+
+    Con `require_github_token=False` (modo MCP remoto) permite arrancar sin
+    credencial de GitHub y sin invocar al CLI `gh`.
     """
     environment = os.environ if environ is None else environ
     path = DEFAULT_ENV_FILE if env_file is None else env_file
@@ -109,8 +116,10 @@ def load_settings(
 
     # Orden: entorno, backend/.env, y recien ahi el 'gh' CLI. Lo explicito
     # siempre gana sobre lo que haya logueado en la maquina
-    token = source.get(GITHUB_TOKEN_ENV, "").strip() or (read_gh_cli_token() or "")
-    if not token:
+    token = source.get(GITHUB_TOKEN_ENV, "").strip()
+    if not token and require_github_token:
+        token = read_gh_cli_token() or ""
+    if not token and require_github_token:
         # Vacio y ausente son el mismo caso: un '.env' con 'GITHUB_TOKEN=' define
         # la variable pero no aporta credencial
         raise MissingCredentialError(MISSING_CREDENTIAL_MESSAGE)
@@ -118,7 +127,7 @@ def load_settings(
     api_url = source.get(GITHUB_API_URL_ENV, "").strip() or DEFAULT_GITHUB_API_URL
 
     return Settings(
-        github_token=token,
+        github_token=token or None,
         github_api_url=api_url.rstrip("/"),
         # Vacio y ausente son lo mismo: un '.env' con 'GEMINI_API_KEY=' no aporta key
         gemini_api_key=source.get(GEMINI_API_KEY_ENV, "").strip() or None,

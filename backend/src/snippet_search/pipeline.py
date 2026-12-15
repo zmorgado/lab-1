@@ -13,15 +13,16 @@ volver a llamar al LLM (#38, #22). Faltan los filtros (#19).
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import textwrap
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Final
+from typing import Any, Final, Protocol
 from urllib.parse import parse_qs, urlparse
 
 from .ast_subtrees import SnippetShape, Subtree, UnparseableSource, analyze_snippet, isolate
-from .github import GitHubClient, GitHubError, RateLimit
+from .github import GitHubClient, GitHubError, RateLimit, RawGitHubClient
 from .ast_grep_tags import SUPPORTED_LANGUAGES, Tiers, extract_tags
 from .llm import KINDS, LlmError, TagExtractor, TagSet
 from .query import SearchQuery, build_query
@@ -29,6 +30,7 @@ from .tag_selection import QUERY_TIERS, PoolTag, select
 from .results import (
     DEFAULT_MAX_RESULTS,
     Candidate,
+    Location,
     MergedFile,
     Result,
     merge_files,
@@ -58,6 +60,12 @@ UNIXCODER_MODEL: Final = "microsoft/unixcoder-base"
 
 # Puntua el snippet contra cada candidato: un coseno por candidato, en orden
 Ranker = Callable[[str, list[str]], list[float]]
+
+
+class RawFetcher(Protocol):
+    """Costura minima para bajar codigo publico sin token (raw.githubusercontent.com)."""
+
+    async def get_file_contents(self, repo: str, path: str, ref: str) -> str: ...
 
 
 class SearchError(Exception):
@@ -129,6 +137,52 @@ class Skipped:
     repo: str
     path: str
     reason: str
+
+
+@dataclass(frozen=True)
+class CandidateFile:
+    """Un archivo publico candidato antes de aislar sus subarboles AST.
+
+    Acepta `code` inline o `(locations, ref)` para descargarlo sin credenciales
+    desde raw.githubusercontent.com.
+    """
+
+    sha: str
+    locations: tuple[Location, ...]
+    queries: tuple[str, ...] = ()
+    ref: str | None = None
+    code: str | None = None
+
+    @classmethod
+    def from_location(
+        cls,
+        repo: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        sha: str | None = None,
+        html_url: str | None = None,
+        queries: Sequence[str] = (),
+        code: str | None = None,
+    ) -> "CandidateFile":
+        return cls(
+            sha=sha or f"{repo}/{path}",
+            locations=(Location(repo, path, html_url),),
+            queries=tuple(queries),
+            ref=ref,
+            code=code,
+        )
+
+
+@dataclass(frozen=True)
+class RankOutcome:
+    """Salida de las etapas 4 y 5 (AST + UniXcoder), compartida por Web y MCP."""
+
+    snippet: SnippetShape
+    results: tuple[Result, ...] = ()
+    candidates: tuple[Candidate, ...] = ()
+    skipped: tuple[Skipped, ...] = ()
+    rejected: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -219,74 +273,9 @@ async def preview(
     )
 
 
-async def search(
-    github: GitHubClient,
-    source: str,
-    language: str,
-    *,
-    llm: TagExtractor | None = None,
-    rank: Ranker,
-    max_results: int = DEFAULT_MAX_RESULTS,
-    tags: Sequence[SelectedTag] | None = None,
-) -> SearchOutcome:
-    """Del snippet pegado a los resultados (#8): subarboles de GitHub ordenados
-    por coseno, hasta `max_results`.
-
-    Con `tags`, los que el usuario confirmo en el preview, la busqueda corre
-    sobre esos y no vuelve a llamar al LLM (#38).
-    """
-    plan = await preview(source, language, llm=llm, tags=tags)
-    tiers, queries, anchors = plan.tiers, plan.queries, plan.anchors
-
-    snippet = analyze_snippet(source)
-
-    # [TAGS github]
-    #input(A) -> grep(A) -> AST(A) -> TAGS PRELIM: a) generarlos con grep -> interpret LLM                                    
-    #                                                  +
-    #                                                 sumar pequeño parrafo de contexto
-
-    #[TAGS ANCLAS (resultados de llm + algun otro creterio de afinamiento)] -> pruning.
-
-
-
-
-    #[TAGS] -> query github REQUERIMIENTOS: ambiguedad para no hacer una busqueda explicita y perdernos de casos
-    #[TAGS ANCLAS] -> pruning de los resultados de github search code. REQUERIMIENTOS: mayor nivel de espeficididad (sumar tags o reemplazar de los TAGS busqueda)
-
-    runs, rate_limit = await _run_queries(github, list(queries))
-    files, private_excluded = merge_files(
-        [(run.kind, run.body) for run in runs], MAX_CANDIDATE_FILES
-    )
-
-    # En serie a proposito, como las queries: GitHub pide no mandarle requests
-    # concurrentes, para no pisar el limite secundario
-    fetched = []
-    for file in files:
-        fetched.append(await _fetch(github, file))
-
-    found, skipped, rejected = _isolate_files(fetched, snippet, anchors)
-
-    # Sobre el techo pasan primero los de archivos que encontraron mas queries,
-    # despues los que matchearon mas anclas; a igualdad, el orden del merge
-    found.sort(key=lambda pair: (len(pair[0].queries), len(pair[1].anchors)), reverse=True)
-    rejected["budget"] = max(0, len(found) - MAX_EMBEDDED_SUBTREES)
-    candidates = _rank(rank, source, found[:MAX_EMBEDDED_SUBTREES])
-    results = to_results(candidates, {run.kind: run.query.q for run in runs}, max_results)
-
-    return SearchOutcome(
-        tiers=tiers,
-        queries=tuple(runs),
-        rate_limit=rate_limit,
-        snippet=snippet,
-        llm_tags=plan.llm_tags,
-        llm_error=plan.llm_error,
-        anchors=anchors,
-        results=results,
-        candidates=candidates,
-        skipped=tuple(skipped),
-        private_excluded=private_excluded,
-        rejected=rejected,
-    )
+def warmup_ranker() -> None:
+    """Precarga UniXcoder en memoria (util al arrancar el servidor MCP)."""
+    _unixcoder()
 
 
 def unixcoder_rank(query: str, snippets: list[str]) -> list[float]:
@@ -307,6 +296,110 @@ def _unixcoder() -> Any:
     model = UniXcoder(UNIXCODER_MODEL).to(device)
     model.eval()
     return model
+
+
+async def rank_candidates(
+    source: str,
+    files: Sequence[CandidateFile],
+    *,
+    anchors: Sequence[str] = (),
+    query_text: Mapping[str, str] = {},
+    raw_client: RawFetcher | None = None,
+    rank: Ranker = unixcoder_rank,
+    max_results: int = DEFAULT_MAX_RESULTS,
+) -> RankOutcome:
+    """Etapas 4 y 5 (AST + UniXcoder) sin depender de GitHubClient ni de tokens.
+
+    Acepta archivos con `code` inline o los descarga en serie desde
+    raw.githubusercontent.com cuando traen `ref`, aisla subarboles con
+    tree-sitter y los rankea con UniXcoder en un thread aparte.
+    """
+    snippet = analyze_snippet(source)
+    fetched = await _resolve_candidates(files, raw_client)
+    found, skipped, rejected = _isolate_files(fetched, snippet, tuple(anchors))
+
+    # Sobre el techo pasan primero los de archivos que encontraron mas queries,
+    # despues los que matchearon mas anclas; a igualdad, el orden recibido
+    found.sort(key=lambda pair: (len(pair[0].queries), len(pair[1].anchors)), reverse=True)
+    rejected["budget"] = max(0, len(found) - MAX_EMBEDDED_SUBTREES)
+    candidates = await _rank(rank, source, found[:MAX_EMBEDDED_SUBTREES])
+    results = to_results(candidates, query_text, max_results)
+
+    return RankOutcome(
+        snippet=snippet,
+        results=results,
+        candidates=candidates,
+        skipped=tuple(skipped),
+        rejected=rejected,
+    )
+
+
+async def search(
+    github: GitHubClient,
+    source: str,
+    language: str,
+    *,
+    llm: TagExtractor | None = None,
+    rank: Ranker = unixcoder_rank,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    tags: Sequence[SelectedTag] | None = None,
+) -> SearchOutcome:
+    """Del snippet pegado a los resultados (#8): subarboles de GitHub ordenados
+    por coseno, hasta `max_results`.
+
+    Con `tags`, los que el usuario confirmo en el preview, la busqueda corre
+    sobre esos y no vuelve a llamar al LLM (#38).
+    """
+    plan = await preview(source, language, llm=llm, tags=tags)
+    tiers, queries, anchors = plan.tiers, plan.queries, plan.anchors
+
+    runs, rate_limit = await _run_queries(github, list(queries))
+    files, private_excluded = merge_files(
+        [(run.kind, run.body) for run in runs], MAX_CANDIDATE_FILES
+    )
+
+    # En serie a proposito, como las queries: GitHub pide no mandarle requests
+    # concurrentes, para no pisar el limite secundario
+    candidate_files: list[CandidateFile] = []
+    fetch_skipped: list[Skipped] = []
+    for file in files:
+        merged, code, reason = await _fetch(github, file)
+        if code is not None:
+            candidate_files.append(
+                CandidateFile(
+                    sha=merged.sha,
+                    locations=merged.locations,
+                    queries=merged.queries,
+                    code=code,
+                )
+            )
+        elif reason is not None:
+            first = merged.locations[0]
+            fetch_skipped.append(Skipped(first.repo, first.path, reason))
+
+    ranked = await rank_candidates(
+        source,
+        candidate_files,
+        anchors=anchors,
+        query_text={run.kind: run.query.q for run in runs},
+        rank=rank,
+        max_results=max_results,
+    )
+
+    return SearchOutcome(
+        tiers=tiers,
+        queries=tuple(runs),
+        rate_limit=rate_limit,
+        snippet=ranked.snippet,
+        llm_tags=plan.llm_tags,
+        llm_error=plan.llm_error,
+        anchors=anchors,
+        results=ranked.results,
+        candidates=ranked.candidates,
+        skipped=(*fetch_skipped, *ranked.skipped),
+        private_excluded=private_excluded,
+        rejected=ranked.rejected,
+    )
 
 
 def _isolate_files(
@@ -337,16 +430,50 @@ def _isolate_files(
     return found, skipped, rejected
 
 
-def _rank(
+async def _resolve_candidates(
+    files: Sequence[CandidateFile],
+    raw_client: RawFetcher | None,
+) -> list[tuple[MergedFile, str | None, str | None]]:
+    """Resuelve el codigo de cada candidato; las descargas van siempre en serie."""
+    needs_fetch = any(
+        file.code is None and file.locations and file.ref for file in files
+    )
+    if needs_fetch and raw_client is None:
+        async with RawGitHubClient() as client:
+            return await _resolve_candidates(files, client)
+
+    resolved: list[tuple[MergedFile, str | None, str | None]] = []
+    for file in files:
+        if not file.locations:
+            continue
+        merged = MergedFile(file.sha, {}, file.queries, file.locations)
+        if file.code is not None:
+            resolved.append((merged, file.code, None))
+            continue
+        if not file.ref:
+            resolved.append((merged, None, "the search result carries no ref to fetch"))
+            continue
+        assert raw_client is not None
+        first = file.locations[0]
+        try:
+            code = await raw_client.get_file_contents(first.repo, first.path, file.ref)
+        except GitHubError as error:
+            resolved.append((merged, None, _github_reason(error)))
+        else:
+            resolved.append((merged, code, None))
+    return resolved
+
+
+async def _rank(
     rank: Ranker, source: str, found: list[tuple[MergedFile, Subtree]]
 ) -> tuple[Candidate, ...]:
-    """Un coseno por subarbol. El orden y el corte son de to_results (#8)."""
+    """Un coseno por subarbol. Corre en un thread para no bloquear el event loop."""
     if not found:
         return ()
 
-    # Futuro: UniXcoder bloquea el event loop mientras embebe; correrlo en un
-    # thread con asyncio.to_thread (y volver async a _rank)
-    scores = rank(textwrap.dedent(source).strip(), [subtree.code for _, subtree in found])
+    scores = await asyncio.to_thread(
+        rank, textwrap.dedent(source).strip(), [subtree.code for _, subtree in found]
+    )
     return tuple(
         Candidate(file, subtree, score) for (file, subtree), score in zip(found, scores)
     )
