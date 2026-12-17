@@ -21,7 +21,6 @@ import textwrap
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Final, Protocol
-from urllib.parse import parse_qs, urlparse
 
 from .ast_subtrees import SnippetShape, Subtree, UnparseableSource, analyze_snippet, isolate
 from .github import GitHubClient, GitHubError, RateLimit, RawGitHubClient
@@ -41,7 +40,6 @@ from .results import (
     MergedFile,
     Result,
     merge_files,
-    repo_of,
     to_results,
     without_private,
 )
@@ -204,6 +202,14 @@ class CandidateFile:
 
 
 @dataclass(frozen=True)
+class IngestedHits:
+    """Candidatos publicos deduplicados por `sha` y conteo de privados excluidos."""
+
+    files: tuple[CandidateFile, ...] = ()
+    private_excluded: int = 0
+
+
+@dataclass(frozen=True)
 class RankOutcome:
     """Salida de las etapas 4 y 5 (AST + UniXcoder), compartida por Web y MCP."""
 
@@ -212,6 +218,7 @@ class RankOutcome:
     candidates: tuple[Candidate, ...] = ()
     skipped: tuple[Skipped, ...] = ()
     rejected: dict[str, int] = field(default_factory=dict)
+    private_excluded: int = 0
 
 
 @dataclass(frozen=True)
@@ -349,9 +356,32 @@ def _unixcoder() -> Any:
     return model
 
 
+def ingest_hits(hits: Any, *, limit: int = MAX_CANDIDATE_FILES) -> IngestedHits:
+    """Unifica resultados de `search/code`, `gh search code --json` o GitHub MCP.
+
+    Deduplica por `sha`, excluye repositorios privados/internos, ordena primero
+    los archivos encontrados por mas queries y extrae el `ref` de descarga.
+    """
+    if isinstance(hits, IngestedHits):
+        return IngestedHits(hits.files[:limit], hits.private_excluded)
+
+    merged, private_excluded = merge_files(_as_query_batches(hits), limit)
+    files = tuple(
+        CandidateFile(
+            sha=file.sha,
+            locations=file.locations,
+            queries=file.queries,
+            ref=file.ref,
+            code=file.code,
+        )
+        for file in merged
+    )
+    return IngestedHits(files=files, private_excluded=private_excluded)
+
+
 async def rank_candidates(
     source: str,
-    files: Sequence[CandidateFile],
+    files: Sequence[CandidateFile | Mapping[str, Any]] | Mapping[str, Any] | IngestedHits,
     *,
     anchors: Sequence[str] = (),
     query_text: Mapping[str, str] = {},
@@ -361,12 +391,25 @@ async def rank_candidates(
 ) -> RankOutcome:
     """Etapas 4 y 5 (AST + UniXcoder) sin depender de GitHubClient ni de tokens.
 
-    Acepta archivos con `code` inline o los descarga en serie desde
-    raw.githubusercontent.com cuando traen `ref`, aisla subarboles con
-    tree-sitter y los rankea con UniXcoder en un thread aparte.
+    Acepta `CandidateFile`, `IngestedHits` o resultados crudos de GitHub (`search/code`,
+    `gh search code --json` o MCP). Descarga los candidatos faltantes en serie desde
+    raw.githubusercontent.com cuando traen `ref`, aisla subarboles con tree-sitter
+    y los rankea con UniXcoder en un thread aparte.
     """
+    if (
+        isinstance(files, Sequence)
+        and not isinstance(files, (str, bytes))
+        and all(isinstance(f, CandidateFile) for f in files)
+    ):
+        candidate_files: Sequence[CandidateFile] = files
+        private_excluded = 0
+    else:
+        ingested = ingest_hits(files)
+        candidate_files = ingested.files
+        private_excluded = ingested.private_excluded
+
     snippet = analyze_snippet(source)
-    fetched = await _resolve_candidates(files, raw_client)
+    fetched = await _resolve_candidates(candidate_files, raw_client)
     found, skipped, rejected = _isolate_files(fetched, snippet, tuple(anchors))
 
     # Sobre el techo pasan primero los de archivos que encontraron mas queries,
@@ -382,6 +425,7 @@ async def rank_candidates(
         candidates=candidates,
         skipped=tuple(skipped),
         rejected=rejected,
+        private_excluded=private_excluded,
     )
 
 
@@ -700,6 +744,58 @@ async def _llm_tags(
         return None, error.code
 
 
+def _as_query_batches(hits: Any) -> list[tuple[str, Any]]:
+    if hits is None:
+        return []
+    if isinstance(hits, Mapping):
+        if (
+            "items" in hits
+            and isinstance(hits["items"], Sequence)
+            and not isinstance(hits["items"], (str, bytes))
+        ):
+            return [("", hits)]
+        if any(key in hits for key in ("path", "repository", "repo", "sha")):
+            return [("", [hits])]
+        return [(str(kind), _expand_candidates(body)) for kind, body in hits.items()]
+    if isinstance(hits, Sequence) and not isinstance(hits, (str, bytes)):
+        if not hits:
+            return []
+        if all(
+            isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str)
+            for entry in hits
+        ):
+            return [(kind, _expand_candidates(body)) for kind, body in hits]
+        return [("", _expand_candidates(hits))]
+    return []
+
+
+def _expand_candidates(body: Any) -> Any:
+    if (
+        isinstance(body, Sequence)
+        and not isinstance(body, (str, bytes))
+        and any(isinstance(item, CandidateFile) for item in body)
+    ):
+        expanded: list[Any] = []
+        for item in body:
+            if isinstance(item, CandidateFile):
+                expanded.extend(
+                    {
+                        "sha": item.sha,
+                        "repo": loc.repo,
+                        "path": loc.path,
+                        "html_url": loc.html_url,
+                        "ref": item.ref,
+                        "code": item.code,
+                        "queries": item.queries,
+                    }
+                    for loc in item.locations
+                )
+            else:
+                expanded.append(item)
+        return expanded
+    return body
+
+
 async def _fetch(
     github: GitHubClient, file: MergedFile
 ) -> tuple[MergedFile, str | None, str | None]:
@@ -707,13 +803,12 @@ async def _fetch(
 
     Nunca llega uno privado: merge_files ya los dejo afuera (#8).
     """
-    item = file.item
-    ref = parse_qs(urlparse(item.get("url", "")).query).get("ref", [None])[0]
-    if ref is None:
+    if file.ref is None:
         return file, None, "the search result carries no ref to fetch"
 
+    first = file.locations[0]
     try:
-        response = await github.get_file_contents(repo_of(item), item.get("path", ""), ref)
+        response = await github.get_file_contents(first.repo, first.path, file.ref)
     except GitHubError as error:
         return file, None, _github_reason(error)
     return file, response.body, None
