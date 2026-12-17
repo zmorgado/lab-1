@@ -30,6 +30,7 @@ from snippet_search.llm import (
     ExplainItem,
     GeminiClient,
     LlmError,
+    TagSet,
 )
 
 # El snippet del ejemplo de #7 ("Validation against the dictionary-ranking
@@ -377,3 +378,25 @@ async def test_a_malformed_retry_after_is_ignored_not_fatal() -> None:
         await _client(handler).extract_tags(SNIPPET)
 
     assert exc.value.retry_after is None
+
+
+def test_tag_set_from_pairs_normalizes_external_llm_tags_against_seed_tiers() -> None:
+    pairs = [
+        ("sorted", "syntactic"),
+        ("  ", "syntactic"),
+        ("Sorted", "paradigm"),
+        ('say "hi"', "conceptual"),
+        ("bad", "algorithm"),
+        *((f"api_{i}", "syntactic") for i in range(10)),
+        ("itemgetter", "paradigm"),
+    ]
+
+    tag_set = TagSet.from_pairs(pairs, tiers=TIERS, language=" Python ")
+
+    assert tag_set.language == "Python"
+    assert [(t.text, t.kind, t.source) for t in tag_set.tags] == [
+        ("sorted", "syntactic", SOURCE_SEED),
+        ("say hi", "conceptual", SOURCE_LLM),
+        *((f"api_{i}", "syntactic", SOURCE_LLM) for i in range(MAX_TAGS_PER_KIND - 1)),
+        ("itemgetter", "paradigm", SOURCE_LLM),
+    ]

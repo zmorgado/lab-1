@@ -1,4 +1,6 @@
-from snippet_search.ast_grep_tags import Tiers, extract_tags
+import pytest
+
+from snippet_search.ast_grep_tags import Tiers, extract_tags, looks_like_other_language
 
 RANK_BY_VALUE = '''
 from operator import itemgetter
@@ -147,3 +149,48 @@ def test_tool_directives_are_not_prose() -> None:
     )
 
     assert extract_tags(snippet).domain == ("handle", "empty", "input")
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "function rank(items) {\n  return items.sort();\n}",
+        "const rank = (items) => {\n  return items.slice().sort();\n};",
+        "export interface RankResult {\n  score: number;\n}",
+        "package main\n\nfunc main() {}",
+        "pub fn solve(x: i32) -> i32 {\n    let mut y = x;\n    y\n}",
+        "#include <vector>\n",
+        "public class App {\n    public static void main(String[] args) {}\n}",
+        "// sort items\nfoo(a, b) {",
+        "def rank(items)\n  items.sort\nend",
+        "SELECT id, name FROM users WHERE active = 1;",
+    ],
+    ids=[
+        "js_function",
+        "js_arrow",
+        "ts_interface",
+        "go",
+        "rust",
+        "cpp_include",
+        "java",
+        "c_comment",
+        "ruby",
+        "sql",
+    ],
+)
+def test_looks_like_other_language_detects_non_python_syntax(snippet: str) -> None:
+    assert looks_like_other_language(snippet) is True
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        RANK_BY_VALUE,
+        "   \n  ",
+        'def split(items):\n    mid = len(items) // 2\n    return {"left": items[:mid]\n',
+        'def rank(items):\n    """Call function foo(x) at https://example.com"""\n    # const x = 1; // comment\n    return sorted(items\n',
+    ],
+    ids=["valid_python", "blank", "broken_python_floor_div", "broken_python_with_docstring_and_comment"],
+)
+def test_looks_like_other_language_keeps_valid_and_broken_python(snippet: str) -> None:
+    assert looks_like_other_language(snippet) is False

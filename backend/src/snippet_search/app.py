@@ -25,7 +25,6 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
-from .ast_grep_tags import SUPPORTED_LANGUAGES, Tiers, extract_tags
 from .config import Settings, load_settings
 from .github import ERROR_QUERY_INVALID, GitHubClient, GitHubError, RateLimit
 from .llm import (
@@ -48,7 +47,15 @@ from .models import (
     TagsRequest,
     TagsResponse,
 )
-from .pipeline import Ranker, SearchError, preview, search, unixcoder_rank
+from .pipeline import (
+    Ranker,
+    SearchError,
+    ensure_supported_language,
+    extract_python_tags,
+    preview,
+    search,
+    unixcoder_rank,
+)
 
 # 'owner/name', el formato que devuelve search/code en repository.full_name
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -224,14 +231,19 @@ def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) 
 
     @app.post("/api/tags", response_model=TagsResponse)
     async def extract_tags_route(llm: LlmDep, payload: TagsRequest) -> TagsResponse | Response:
+        if payload.language is not None:
+            ensure_supported_language(payload.language)
+        tiers = extract_python_tags(payload.source)
         try:
             result = await llm.extract_tags(
-                payload.source, language=payload.language, tiers=_seed_tiers(payload)
+                payload.source, language=payload.language, tiers=tiers
             )
         except LlmError as error:
             # Solo /api/tags informa fallback al grep (#7), salvo snippet vacio
             fallback = None if error.code == ERROR_EMPTY_SOURCE else "grep"
             return _llm_error_response(error, fallback=fallback)
+        if result.language:
+            ensure_supported_language(result.language)
         return TagsResponse.model_validate({"language": result.language, "tags": result.as_list()})
 
     @app.get("/api/contents", response_class=PlainTextResponse)
@@ -266,14 +278,6 @@ def _invalid(message: str) -> JSONResponse:
     return JSONResponse(
         status_code=422, content={"code": ERROR_QUERY_INVALID, "message": message}
     )
-
-
-def _seed_tiers(payload: TagsRequest) -> Tiers | None:
-    """Los tiers del AST para el LLM. Salen del extractor de Python: con otro
-    lenguaje declarado darian tags sin sentido, asi que ese va sin tiers."""
-    if payload.language and payload.language.lower() not in SUPPORTED_LANGUAGES:
-        return None
-    return extract_tags(payload.source)
 
 
 def _rate_limit_headers(rate_limit: RateLimit | None) -> dict[str, str]:

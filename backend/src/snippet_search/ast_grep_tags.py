@@ -71,6 +71,64 @@ COMMENT_DIRECTIVE_PATTERN = re.compile(
 # De un 'TODO: ...' queda lo que dice, sin la marca
 COMMENT_MARKERS = frozenset({"todo", "fixme", "hack"})
 
+# Directivas de preprocesador C/C++ o apertura de PHP (en Python '#include' pasa como comentario)
+PREPROCESSOR_FOREIGN_PATTERN = re.compile(
+    r"(?m)^\s*#\s*include\s*[<\"][^>\"\n]+[>\"]|<\?php\b"
+)
+
+# En una sola pasada saca strings (incluidos los sin cerrar en un paste truncado) y
+# comentarios '#' de Python, para que palabras dentro de docstrings o URLs ('https://...')
+# nunca disparen los patrones de otros lenguajes
+STRING_OR_COMMENT_PATTERN = re.compile(
+    r'"""[\s\S]*?(?:"""|$)'
+    r"|'''[\s\S]*?(?:'''|$)"
+    r'|"(?:\\.|[^"\\\n])*"?'
+    r"|'(?:\\.|[^'\\\n])*'?"
+    r"|#[^\n]*"
+)
+
+# Sintaxis que no existe en Python, evaluada solo cuando `ast.parse` ya fallo
+OTHER_LANGUAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Comentarios C-family: '//' al inicio de linea (no division entera 'a // b') o '/* ...'
+    re.compile(r"(?m)^\s*//"),
+    re.compile(r"/\*"),
+    # JavaScript / TypeScript
+    re.compile(r"(?m)^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*\s*\("),
+    re.compile(r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$[{]"),
+    re.compile(r"=>\s*\{"),
+    re.compile(r"(?m)^\s*(?:export\s+)?interface\s+[A-Za-z_]\w*\s*(?:<[^>]+>\s*)?\{"),
+    # Go
+    re.compile(r"(?m)^\s*package\s+[A-Za-z_]\w*\s*$"),
+    re.compile(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\("),
+    # Rust
+    re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_]\w*\s*[<(]"),
+    re.compile(r"\blet\s+mut\s+[A-Za-z_]"),
+    re.compile(r"(?m)^\s*(?:pub\s+)?(?:struct|enum|trait|impl)\b[^{;\n]*\{"),
+    # Java / C# / Kotlin / Swift
+    re.compile(
+        r"(?m)^\s*(?:public|private|protected|internal)\s+"
+        r"(?:static\s+|final\s+|abstract\s+|async\s+|override\s+)*"
+        r"(?:class|interface|enum|record|struct|void|fun|func|[A-Za-z_][\w.<>\[\]?]*\s+[A-Za-z_]\w*\s*\()"
+    ),
+    re.compile(r"(?m)^\s*namespace\s+[A-Za-z_][\w.]*"),
+    re.compile(r"(?m)^\s*(?:suspend\s+)?fun\s+[A-Za-z_]\w*\s*[<(]"),
+    # C / C++
+    re.compile(r"\bstd::[A-Za-z_]\w*"),
+    re.compile(
+        r"(?m)^\s*(?:static\s+|inline\s+|virtual\s+|constexpr\s+)*"
+        r"(?:void|int|long|short|char|float|double|bool|auto|size_t|unsigned|signed)\s+"
+        r"[*&]*[A-Za-z_]\w*\s*\([^;\n]*\)\s*\{"
+    ),
+    # Control de flujo con llaves en cualquier lenguaje C-family
+    re.compile(r"(?m)^\s*(?:if|for|while|switch)\s*\([^)\n]*\)\s*\{"),
+    re.compile(r"\}\s*else\b[^{;\n]*\{"),
+    # Ruby ('do |x|' o 'def ...' sin ':' cerrado con 'end')
+    re.compile(r"\bdo\s*\|[^|\n]+\|"),
+    re.compile(r"(?ms)^\s*def\s+[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]*\r?$.*^\s*end[ \t]*\r?$"),
+    # SQL
+    re.compile(r"(?ims)^\s*select\b[\s\S]+\bfrom\s+[A-Za-z_`\"\[][\w.]*"),
+)
+
 
 @dataclass(frozen=True)
 class Tiers:
@@ -87,6 +145,25 @@ class Tiers:
     def ordered(self) -> tuple[str, ...]:
         """Todos los candidatos, nivel por nivel: el orden en que llenan la query."""
         return (*self.apis, *self.structures, *self.domain)
+
+
+def looks_like_other_language(snippet: str) -> bool:
+    """Detecta de forma conservadora si un snippet que no parsea como Python es otro lenguaje.
+
+    Nunca rechaza Python valido (salvo directivas como `#include <...>` sin codigo Python),
+    y en Python roto ignora strings y comentarios `#` para no dar falsos positivos.
+    """
+    if not snippet.strip():
+        return False
+    dedented = textwrap.dedent(snippet)
+    try:
+        tree = ast.parse(dedented)
+    except (SyntaxError, ValueError):
+        if PREPROCESSOR_FOREIGN_PATTERN.search(dedented):
+            return True
+        stripped = STRING_OR_COMMENT_PATTERN.sub(" ", dedented)
+        return any(pattern.search(stripped) for pattern in OTHER_LANGUAGE_PATTERNS)
+    return not tree.body and bool(PREPROCESSOR_FOREIGN_PATTERN.search(dedented))
 
 
 def extract_tags(snippet: str) -> Tiers:
