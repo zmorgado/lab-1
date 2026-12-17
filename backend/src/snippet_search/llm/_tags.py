@@ -6,6 +6,7 @@ el prompt o el `TagSet` limpio.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -123,6 +124,21 @@ class TagSet:
         """La forma que devuelven /api/tags y /api/search."""
         return [{"tag": t.text, "kind": t.kind, "source": t.source} for t in self.tags]
 
+    @classmethod
+    def from_pairs(
+        cls,
+        pairs: Iterable[tuple[str, str]],
+        *,
+        tiers: Tiers | None = None,
+        language: str | None = None,
+    ) -> "TagSet":
+        """Normaliza pares `(tag, kind)` propuestos por un LLM contra los `tiers` del AST."""
+        seeds = frozenset(tag.lower() for tag in tiers.ordered()) if tiers else frozenset()
+        return cls(
+            tags=_clean_pairs(pairs, seeds),
+            language=language.strip() if isinstance(language, str) else None,
+        )
+
 
 def build_prompt(source: str, *, language: str | None, tiers: Tiers | None) -> str:
     """Arma el prompt de extraccion sobre el codigo ya recortado."""
@@ -138,11 +154,18 @@ def parse_tag_set(
     El schema garantiza la forma, no el contenido: igual se filtran vacios y
     tipos desconocidos, se deduplica y se aplica el tope por tipo.
     """
-    seeds = frozenset(tag.lower() for tag in tiers.ordered()) if tiers else frozenset()
-    language = data.get("language") or fallback_language
-    return TagSet(
-        tags=_clean(data.get("tags"), seeds),
-        language=language.strip() if isinstance(language, str) else None,
+    raw_tags = data.get("tags")
+    pairs = (
+        (tag, kind)
+        for item in (raw_tags if isinstance(raw_tags, list) else ())
+        if isinstance(item, dict)
+        and isinstance((tag := item.get("tag")), str)
+        and isinstance((kind := item.get("kind")), str)
+    )
+    return TagSet.from_pairs(
+        pairs,
+        tiers=tiers,
+        language=data.get("language") or fallback_language,
     )
 
 
@@ -162,15 +185,12 @@ def _seed_lines(tiers: Tiers | None) -> str:
     return "Seed tags:\n" + "\n".join(lines) + "\n\n"
 
 
-def _clean(items: Any, seeds: frozenset[str]) -> tuple[Tag, ...]:
+def _clean_pairs(pairs: Iterable[tuple[str, str]], seeds: frozenset[str]) -> tuple[Tag, ...]:
     """Los tags del modelo en su orden, sin vacios, repetidos ni tipos inventados."""
     kept: list[Tag] = []
     seen: set[str] = set()
     per_kind = dict.fromkeys(KINDS, 0)
-    for item in items if isinstance(items, list) else ():
-        if not isinstance(item, dict):
-            continue
-        text, kind = item.get("tag"), item.get("kind")
+    for text, kind in pairs:
         if not isinstance(text, str) or kind not in KINDS:
             continue
         # Una comilla romperia la frase en 'q', y el usuario no podria confirmar el tag (#35)

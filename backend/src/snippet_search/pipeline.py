@@ -6,9 +6,11 @@ del LLM (#7), una query de search/code por tipo de tag (#19), los archivos de
 cada resultado (#3), el AST (#20), los embeddings (#21) y la lista de
 resultados (#8).
 
-Las etapas 1 y 2 tambien corren solas, en `preview()`: el usuario ve el pool de
-tags, elige y suma los suyos, y la busqueda corre con los que confirmo, sin
-volver a llamar al LLM (#38, #22). Faltan los filtros (#19).
+Las etapas 1 y 2 tambien corren solas, en `prepare_search()` (sincrona, sin
+Gemini ni GitHub) y `preview()` (con Gemini): el usuario ve el pool de tags,
+elige y suma los suyos, y la busqueda corre con los que confirmo, sin volver a
+llamar al LLM (#38, #22). Las etapas 4 y 5 tambien corren solas en
+`rank_candidates()`. Faltan los filtros (#19).
 """
 
 from __future__ import annotations
@@ -91,6 +93,16 @@ class SelectedTag:
 
 
 @dataclass(frozen=True)
+class PlannedQuery:
+    """Una query planificada para un tipo de tag, con lo que entro y lo descartado."""
+
+    kind: str
+    tags: tuple[str, ...]
+    dropped: tuple[str, ...]
+    q: str | None
+
+
+@dataclass(frozen=True)
 class QueryPlan:
     """Las etapas 1 y 2: las queries que va a correr la busqueda y las anclas
     del AST, antes de gastar presupuesto de GitHub."""
@@ -106,30 +118,42 @@ class QueryPlan:
     llm_tags: TagSet | None = None
     llm_error: str | None = None
 
+    def planned_queries(self) -> tuple[PlannedQuery, ...]:
+        """Las queries por tipo en orden, incluyendo los tags seleccionados que no entraron."""
+        built = dict(self.queries)
+        kinds = [kind for kind in TAG_KINDS if any(t.kind == kind for t in self.selected)]
+        return tuple(self._planned_query(kind, built.get(kind)) for kind in kinds)
+
+    def query_text(self) -> dict[str, str]:
+        """Mapa `{kind: q}` listo para pasar a `rank_candidates`."""
+        return {kind: query.q for kind, query in self.queries}
+
     def as_preview(self) -> dict[str, Any]:
         """La forma que devuelve /api/search/preview. Lo que no entro en una
         query por el tope de tags o de largo se informa, no se pierde (#22)."""
-        built = dict(self.queries)
-        kinds = [kind for kind in TAG_KINDS if any(t.kind == kind for t in self.selected)]
         return {
             "pool": [
                 {"tag": t.text, "kind": t.kind, "source": t.source, "selected": t.selected}
                 for t in self.pool
             ],
-            "queries": [self._query_out(kind, built.get(kind)) for kind in kinds],
+            "queries": [
+                {
+                    "kind": q.kind,
+                    "tags": list(q.tags),
+                    "dropped": list(q.dropped),
+                    # Sin nada que entre, ese tipo no corre query
+                    "q": q.q,
+                }
+                for q in self.planned_queries()
+            ],
             "llm": {"error": self.llm_error},
             "is_fallback": self.tiers.is_fallback,
         }
 
-    def _query_out(self, kind: str, query: SearchQuery | None) -> dict[str, Any]:
+    def _planned_query(self, kind: str, query: SearchQuery | None) -> PlannedQuery:
         fitted = query.tags if query else ()
-        return {
-            "kind": kind,
-            "tags": list(fitted),
-            "dropped": [t.text for t in self.selected if t.kind == kind and t.text not in fitted],
-            # Sin nada que entre, ese tipo no corre query
-            "q": query.q if query else None,
-        }
+        dropped = tuple(t.text for t in self.selected if t.kind == kind and t.text not in fitted)
+        return PlannedQuery(kind=kind, tags=fitted, dropped=dropped, q=query.q if query else None)
 
 
 @dataclass(frozen=True)
@@ -241,9 +265,38 @@ class SearchOutcome:
         }
 
 
+def prepare_search(
+    source: str,
+    language: str = "python",
+    *,
+    llm_tags: TagSet | Sequence[SelectedTag] | None = None,
+    tags: Sequence[SelectedTag] | None = None,
+) -> QueryPlan:
+    """Etapas 1 y 2 sin depender de GeminiClient ni de GitHubClient.
+
+    - Sin `llm_tags` ni `tags`: extrae Seed Tags del AST (con regex de fallback)
+      y arma el Tag Pool y la query `tiers` base.
+    - Con `llm_tags`: normaliza los tags propuestos por el LLM del cliente contra
+      los Seed Tags, arma el Tag Pool ponderado y una query por tipo.
+    - Con `tags`: valida los tags confirmados y rearma las queries sin pool.
+    """
+    if llm_tags is not None and tags is not None:
+        raise SearchError(
+            "Cannot combine 'llm_tags' and confirmed 'tags' in the same plan.",
+            ERROR_INVALID_TAG,
+        )
+    if tags is not None:
+        return _confirmed_plan(source, language, tags)
+
+    normalized = _normalized_language(language)
+    tiers = extract_tags(source)
+    tag_set = _coerce_llm_tags(llm_tags, tiers, normalized)
+    return _plan_from_tiers(tiers, normalized, llm_tags=tag_set)
+
+
 async def preview(
     source: str,
-    language: str,
+    language: str = "python",
     *,
     llm: TagExtractor | None = None,
     tags: Sequence[SelectedTag] | None = None,
@@ -255,7 +308,7 @@ async def preview(
     usuario vea que entra mientras edita (#22).
     """
     if tags is not None:
-        return _confirmed_plan(source, language, tags)
+        return prepare_search(source, language, tags=tags)
     normalized = _normalized_language(language)
 
     # TAGS: PART 1 (deterministic AST seed extraction, regex as fallback)
@@ -263,14 +316,7 @@ async def preview(
 
     # TAGS: PART 2 (LLM semantic expansion)
     llm_tags, llm_error = await _llm_tags(llm, source, normalized, tiers)
-
-    pool = select(tiers, llm_tags, normalized)
-    selected = tuple(SelectedTag(t.text, t.kind) for t in pool if t.selected)
-    queries = _searchable(_queries_per_kind(selected, TAG_KINDS, normalized))
-    llm_anchors = [tag.text for tag in llm_tags.tags] if llm_tags else []
-    return QueryPlan(
-        tiers, selected, queries, _anchors(tiers, llm_anchors), pool, llm_tags, llm_error
-    )
+    return _plan_from_tiers(tiers, normalized, llm_tags=llm_tags, llm_error=llm_error)
 
 
 def warmup_ranker() -> None:
@@ -516,6 +562,46 @@ def _queries_per_kind(
         if isinstance(query, SearchQuery):
             queries.append((kind, query))
     return queries
+
+
+def _coerce_llm_tags(
+    llm_tags: TagSet | Sequence[SelectedTag] | None, tiers: Tiers, language: str
+) -> TagSet | None:
+    if llm_tags is None or isinstance(llm_tags, TagSet):
+        return llm_tags
+    for tag in llm_tags:
+        if tag.kind not in KINDS:
+            raise SearchError(
+                f"Unknown LLM tag kind {tag.kind!r}: expected one of {', '.join(KINDS)}.",
+                ERROR_INVALID_TAG,
+            )
+        cleaned = tag.text.replace('"', "").strip()
+        if len(cleaned) > MAX_TAG_LENGTH:
+            raise SearchError(
+                f"A tag can be at most {MAX_TAG_LENGTH} characters long.",
+                ERROR_INVALID_TAG,
+            )
+    return TagSet.from_pairs(
+        ((t.text, t.kind) for t in llm_tags),
+        tiers=tiers,
+        language=language,
+    )
+
+
+def _plan_from_tiers(
+    tiers: Tiers,
+    language: str,
+    *,
+    llm_tags: TagSet | None = None,
+    llm_error: str | None = None,
+) -> QueryPlan:
+    pool = select(tiers, llm_tags, language)
+    selected = tuple(SelectedTag(t.text, t.kind) for t in pool if t.selected)
+    queries = _searchable(_queries_per_kind(selected, TAG_KINDS, language))
+    llm_anchors = [tag.text for tag in llm_tags.tags] if llm_tags else []
+    return QueryPlan(
+        tiers, selected, queries, _anchors(tiers, llm_anchors), pool, llm_tags, llm_error
+    )
 
 
 def _confirmed_plan(source: str, language: str, tags: Sequence[SelectedTag]) -> QueryPlan:
