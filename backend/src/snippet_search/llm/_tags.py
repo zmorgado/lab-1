@@ -136,7 +136,7 @@ class TagSet:
         seeds = frozenset(tag.lower() for tag in tiers.ordered()) if tiers else frozenset()
         return cls(
             tags=_clean_pairs(pairs, seeds),
-            language=language.strip() if isinstance(language, str) else None,
+            language=(language.strip() or None) if isinstance(language, str) else None,
         )
 
 

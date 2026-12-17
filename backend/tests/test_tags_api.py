@@ -68,17 +68,52 @@ def test_the_endpoint_returns_language_and_one_tagged_list(client: TestClient) -
 
 
 @respx.mock
-def test_another_language_goes_to_the_model_without_tiers(client: TestClient) -> None:
+def test_another_declared_language_is_rejected_before_calling_the_model(
+    client: TestClient,
+) -> None:
     gemini = respx.post(GEMINI_URL).mock(
         return_value=httpx.Response(200, json=_gemini_response())
     )
 
     response = client.post("/api/tags", json={"source": SNIPPET, "language": "Go"})
 
-    # Los tiers salen del extractor de Python: para Go no se mandan
-    prompt = json.loads(gemini.calls.last.request.content)["contents"][0]["parts"][0]["text"]
-    assert "Seed tags" not in prompt
-    assert {tag["source"] for tag in response.json()["tags"]} == {"llm"}
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "unsupported_language"
+    assert "fallback" not in body
+    assert not gemini.called
+
+
+@respx.mock
+def test_non_python_syntax_is_rejected_before_calling_the_model(client: TestClient) -> None:
+    gemini = respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(200, json=_gemini_response())
+    )
+
+    response = client.post(
+        "/api/tags", json={"source": "function rank(items) {\n  return items.sort();\n}"}
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "unsupported_language"
+    assert "fallback" not in body
+    assert not gemini.called
+
+
+@respx.mock
+def test_another_language_inferred_by_the_model_is_rejected(client: TestClient) -> None:
+    java_tags = {"tags": [{"tag": "println", "kind": "syntactic"}], "language": "Java"}
+    respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(java_tags)}]}}]})
+    )
+
+    response = client.post("/api/tags", json={"source": 'System.out.println("hello");'})
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "unsupported_language"
+    assert "fallback" not in body
 
 
 def test_a_missing_source_is_a_422(client: TestClient) -> None:

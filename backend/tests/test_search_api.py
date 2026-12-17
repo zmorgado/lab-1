@@ -210,6 +210,44 @@ def test_the_preview_explains_what_it_cannot_search(
     assert not github.called
 
 
+@respx.mock
+def test_pasting_non_python_code_with_default_language_is_rejected_before_the_model(
+    client: TestClient,
+) -> None:
+    gemini = respx.post(GEMINI_URL).mock(return_value=httpx.Response(200, json=_gemini_response()))
+    github = respx.get(SEARCH_CODE).mock(return_value=httpx.Response(200, json=SEARCH_BODY))
+
+    response = client.post(
+        "/api/search/preview",
+        json={"source": "export function rank(items) {\n  return items.sort();\n}"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "unsupported_language"
+    assert not gemini.called
+    assert not github.called
+
+
+@respx.mock
+def test_the_preview_lets_the_model_infer_the_language_and_rejects_non_python(
+    client: TestClient,
+) -> None:
+    java = {"tags": [{"tag": "println", "kind": "syntactic"}], "language": "Java"}
+    gemini = respx.post(GEMINI_URL).mock(return_value=httpx.Response(200, json=_gemini_response(java)))
+    github = respx.get(SEARCH_CODE).mock(return_value=httpx.Response(200, json=SEARCH_BODY))
+
+    response = client.post(
+        "/api/search/preview",
+        json={"source": 'System.out.println("hello");', "language": "python"},
+    )
+
+    prompt = json.loads(gemini.calls.last.request.content)["contents"][0]["parts"][0]["text"]
+    assert "Language:" not in prompt
+    assert response.status_code == 422
+    assert response.json()["code"] == "unsupported_language"
+    assert not github.called
+
+
 # --- busqueda con los tags confirmados ---------------------------------------
 
 CONFIRMED = [

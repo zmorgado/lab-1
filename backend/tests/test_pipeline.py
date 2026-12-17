@@ -635,3 +635,31 @@ def test_prepare_search_rejects_invalid_inputs(kwargs: dict, expected_code: str)
         prepare_search(INSERT_SORTED, **kwargs)
 
     assert exc.value.code == expected_code
+
+
+@pytest.mark.parametrize(
+    "foreign_source",
+    [
+        "function rank(items) {\n  return items.sort();\n}",
+        "package main\n\nfunc main() {}",
+        "pub fn solve(x: i32) -> i32 {\n    let mut y = x;\n    y\n}",
+        "#include <vector>\n",
+    ],
+    ids=["js", "go", "rust", "cpp"],
+)
+def test_prepare_search_rejects_non_python_source_even_with_default_language(
+    foreign_source: str,
+) -> None:
+    for kwargs in ({}, {"tags": [SelectedTag("sort", KIND_SYNTACTIC)]}):
+        with pytest.raises(SearchError) as exc:
+            prepare_search(foreign_source, **kwargs)
+        assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE
+
+
+def test_prepare_search_rejects_tag_set_with_non_python_language() -> None:
+    foreign = TagSet(tags=(Tag("insert", KIND_SYNTACTIC, SOURCE_SEED),), language="JavaScript")
+
+    with pytest.raises(SearchError) as exc:
+        prepare_search(INSERT_SORTED, llm_tags=foreign)
+
+    assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE

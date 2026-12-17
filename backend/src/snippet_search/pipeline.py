@@ -25,7 +25,12 @@ from urllib.parse import parse_qs, urlparse
 
 from .ast_subtrees import SnippetShape, Subtree, UnparseableSource, analyze_snippet, isolate
 from .github import GitHubClient, GitHubError, RateLimit, RawGitHubClient
-from .ast_grep_tags import SUPPORTED_LANGUAGES, Tiers, extract_tags
+from .ast_grep_tags import (
+    SUPPORTED_LANGUAGES,
+    Tiers,
+    extract_tags,
+    looks_like_other_language,
+)
 from .llm import KINDS, LlmError, TagExtractor, TagSet
 from .query import SearchQuery, build_query
 from .tag_selection import QUERY_TIERS, PoolTag, select
@@ -288,8 +293,8 @@ def prepare_search(
     if tags is not None:
         return _confirmed_plan(source, language, tags)
 
-    normalized = _normalized_language(language)
-    tiers = extract_tags(source)
+    normalized = ensure_supported_language(language)
+    tiers = extract_python_tags(source)
     tag_set = _coerce_llm_tags(llm_tags, tiers, normalized)
     return _plan_from_tiers(tiers, normalized, llm_tags=tag_set)
 
@@ -309,13 +314,13 @@ async def preview(
     """
     if tags is not None:
         return prepare_search(source, language, tags=tags)
-    normalized = _normalized_language(language)
+    normalized = ensure_supported_language(language)
 
     # TAGS: PART 1 (deterministic AST seed extraction, regex as fallback)
-    tiers = extract_tags(source)
+    tiers = extract_python_tags(source)
 
-    # TAGS: PART 2 (LLM semantic expansion)
-    llm_tags, llm_error = await _llm_tags(llm, source, normalized, tiers)
+    # TAGS: PART 2 (LLM semantic expansion; language=None para que el modelo infiera el real)
+    llm_tags, llm_error = await _llm_tags(llm, source, None, tiers)
     return _plan_from_tiers(tiers, normalized, llm_tags=llm_tags, llm_error=llm_error)
 
 
@@ -525,14 +530,25 @@ async def _rank(
     )
 
 
-def _normalized_language(language: str) -> str:
-    normalized = language.lower()
+def ensure_supported_language(language: str) -> str:
+    """Normaliza el lenguaje declarado o inferido, o falla si no es Python."""
+    normalized = language.strip().lower()
     if normalized not in SUPPORTED_LANGUAGES:
         raise SearchError(
             f"Only Python snippets are supported for now, not {language!r}.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
     return normalized
+
+
+def extract_python_tags(source: str) -> Tiers:
+    """Saca los Seed Tags de Python o falla con `unsupported_language` si es otro lenguaje."""
+    if looks_like_other_language(source):
+        raise SearchError(
+            "Only Python snippets are supported for now.",
+            ERROR_UNSUPPORTED_LANGUAGE,
+        )
+    return extract_tags(source)
 
 
 def _searchable(
@@ -595,6 +611,8 @@ def _plan_from_tiers(
     llm_tags: TagSet | None = None,
     llm_error: str | None = None,
 ) -> QueryPlan:
+    if llm_tags is not None and llm_tags.language:
+        ensure_supported_language(llm_tags.language)
     pool = select(tiers, llm_tags, language)
     selected = tuple(SelectedTag(t.text, t.kind) for t in pool if t.selected)
     queries = _searchable(_queries_per_kind(selected, TAG_KINDS, language))
@@ -607,7 +625,7 @@ def _plan_from_tiers(
 def _confirmed_plan(source: str, language: str, tags: Sequence[SelectedTag]) -> QueryPlan:
     """Una query por tipo con los tags que confirmo el usuario. Los tiers se
     recalculan: son deterministicos y no cuestan nada."""
-    normalized = _normalized_language(language)
+    normalized = ensure_supported_language(language)
     selected = tuple(SelectedTag(_valid_text(tag), tag.kind) for tag in tags)
     kinds = {tag.kind for tag in tags}
     # La query de tiers reemplaza a las del LLM: juntas pasarian las tres
@@ -618,7 +636,7 @@ def _confirmed_plan(source: str, language: str, tags: Sequence[SelectedTag]) -> 
             ERROR_INVALID_TAG,
         )
     queries = _queries_per_kind(selected, TAG_KINDS, normalized)
-    tiers = extract_tags(source)
+    tiers = extract_python_tags(source)
     anchors = _anchors(tiers, [tag.text for tag in selected])
     return QueryPlan(tiers, selected, _searchable(queries), anchors)
 
@@ -671,7 +689,7 @@ async def _run_queries(
 
 
 async def _llm_tags(
-    llm: TagExtractor | None, source: str, language: str, tiers: Tiers
+    llm: TagExtractor | None, source: str, language: str | None, tiers: Tiers
 ) -> tuple[TagSet | None, str | None]:
     # El LLM es un complemento: si no esta o falla, la corrida sigue con el grep
     if llm is None:
