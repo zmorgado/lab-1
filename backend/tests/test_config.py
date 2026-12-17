@@ -211,3 +211,17 @@ def test_the_gh_token_is_stripped(monkeypatch) -> None:
     monkeypatch.setattr("subprocess.run", ok)
 
     assert read_gh_cli_token() == "gho_x"
+
+
+def test_load_settings_allows_missing_token_when_not_required(monkeypatch, tmp_path) -> None:
+    # En modo MCP sin credenciales, no debe fallar ni invocar al CLI de gh
+    def should_not_be_called():
+        raise AssertionError("read_gh_cli_token no deberia correr si el token no es obligatorio")
+
+    monkeypatch.setattr("snippet_search.config.read_gh_cli_token", should_not_be_called)
+
+    settings = load_settings(
+        {}, env_file=tmp_path / "nonexistent.env", require_github_token=False
+    )
+
+    assert settings.github_token is None

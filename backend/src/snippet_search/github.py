@@ -15,13 +15,16 @@ from typing import Any, Final, Generic, TypeVar
 
 import httpx
 
-from .config import Settings
+from .config import MISSING_CREDENTIAL_MESSAGE, MissingCredentialError, Settings
 
 # Version de la API fijada a mano: sin este header GitHub sirve la version por
 # defecto, que puede cambiar debajo nuestro
 GITHUB_API_VERSION = "2022-11-28"
+RAW_GITHUB_BASE_URL: Final = "https://raw.githubusercontent.com"
 
 REQUEST_TIMEOUT_SECONDS = 30.0
+# Mismo tope de 1 MB que la API de contents para blobs inline
+MAX_RAW_FILE_BYTES: Final = 1_000_000
 
 # Arriba de 1MB la API de contents no manda el blob inline (encoding 'none')
 LARGE_FILE_STATUS = 413
@@ -170,6 +173,9 @@ class GitHubClient:
     """Cliente async sobre httpx. Se usa como context manager."""
 
     def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+        if not settings.github_token:
+            raise MissingCredentialError(MISSING_CREDENTIAL_MESSAGE)
+        self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=settings.github_api_url,
             timeout=REQUEST_TIMEOUT_SECONDS,
@@ -192,7 +198,8 @@ class GitHubClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._owns_client:
+            await self._client.aclose()
 
     async def search_code(
         self, q: str, per_page: int | None = None, page: int | None = None
@@ -251,26 +258,7 @@ class GitHubClient:
                 rate_limit,
             ) from error
 
-        # Un binario de bytes bajos decodifica como UTF-8 valido, asi que decodificar
-        # no alcanza para detectarlo. El byte NUL es la heuristica habitual (la misma
-        # que usa git): no aparece en texto, si en cualquier binario.
-        if NUL_BYTE in raw:
-            raise GitHubError(
-                UNUSABLE_CONTENT_STATUS,
-                {"message": f"'{path}' looks like a binary file, not source"},
-                rate_limit,
-            )
-
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as error:
-            # No es UTF-8: la etapa de AST no lo puede parsear
-            raise GitHubError(
-                UNUSABLE_CONTENT_STATUS,
-                {"message": f"'{path}' is not decodable UTF-8 text"},
-                rate_limit,
-            ) from error
-
+        text = _decode_source(raw, path, rate_limit)
         return GitHubResponse(body=text, rate_limit=rate_limit)
 
     async def _get(self, url: str, params: dict[str, Any]) -> httpx.Response:
@@ -291,6 +279,93 @@ class GitHubClient:
             )
 
         return response
+
+
+class RawGitHubClient:
+    """Descargador publico sin credenciales sobre raw.githubusercontent.com.
+
+    Permite bajar blobs publicos por (repo, ref, path) sin GITHUB_TOKEN y sin
+    gastar cuota de la API REST. Quien lo llame sobre varios archivos debe
+    hacerlo en serie para no pisar el limite secundario de GitHub.
+    """
+
+    def __init__(
+        self,
+        base_url: str = RAW_GITHUB_BASE_URL,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+
+    async def __aenter__(self) -> "RawGitHubClient":
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def get_file_contents(self, repo: str, path: str, ref: str) -> str:
+        """Trae un archivo publico en texto UTF-8, con tope de 1 MB y filtro binario."""
+        clean_path = path.lstrip("/")
+        try:
+            response = await self._client.get(f"/{repo}/{ref}/{clean_path}")
+        except httpx.HTTPError as error:
+            raise GitHubError(
+                UPSTREAM_UNREACHABLE_STATUS,
+                {"message": f"Could not reach raw GitHub content: {error}"},
+            ) from error
+
+        if response.is_error:
+            raise GitHubError(
+                response.status_code,
+                _body_of(response),
+                RateLimit.from_headers(response.headers),
+            )
+
+        raw = response.content
+        if len(raw) > MAX_RAW_FILE_BYTES:
+            raise GitHubError(
+                LARGE_FILE_STATUS,
+                {"message": f"'{path}' exceeds the {MAX_RAW_FILE_BYTES}-byte limit"},
+            )
+
+        return _decode_source(raw, path)
+
+
+def _decode_source(
+    raw: bytes, path: str, rate_limit: RateLimit | None = None
+) -> str:
+    """Valida que el blob no sea binario ni invalido en UTF-8."""
+    # Un binario de bytes bajos decodifica como UTF-8 valido, asi que decodificar
+    # no alcanza para detectarlo. El byte NUL es la heuristica habitual (la misma
+    # que usa git): no aparece en texto, si en cualquier binario.
+    if NUL_BYTE in raw:
+        raise GitHubError(
+            UNUSABLE_CONTENT_STATUS,
+            {"message": f"'{path}' looks like a binary file, not source"},
+            rate_limit,
+        )
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        # No es UTF-8: la etapa de AST no lo puede parsear
+        raise GitHubError(
+            UNUSABLE_CONTENT_STATUS,
+            {"message": f"'{path}' is not decodable UTF-8 text"},
+            rate_limit,
+        ) from error
 
 
 def _body_of(response: httpx.Response) -> Any:

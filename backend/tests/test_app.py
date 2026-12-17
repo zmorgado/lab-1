@@ -6,7 +6,7 @@ import respx
 from fastapi.testclient import TestClient
 
 from snippet_search.app import create_app
-from snippet_search.search_api import SearchRequest
+from snippet_search.models import SearchRequest
 
 from conftest import RATE_LIMIT_HEADERS, SEARCH_BODY, SETTINGS
 

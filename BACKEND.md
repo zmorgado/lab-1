@@ -30,9 +30,9 @@ backend/
   scripts/              manual runners, never collected by pytest
 ```
 
-Each stage is a flat module (`github.py`, `ast_grep_tags.py`, `llm_tags.py`, ...)
+Each stage is a flat module (`github.py`, `ast_grep_tags.py`, ...)
 and `pipeline.py` chains them. A stage gets a subpackage only when it spans
-several files, as embeddings does. New stages go into the package, not into a
+several files, as `llm/` and `embeddings/` do. New stages go into the package, not into a
 new top-level folder (#30).
 
 ## Commands
@@ -222,7 +222,7 @@ wait for the model and a model failure never fails the search.
 | `ast_subtrees.py` | 4: `analyze_snippet(snippet)` → `SnippetShape`; `isolate(file, shape, anchors)` → `Isolation` |
 | `results.py` | After 5: `merge_files(bodies, limit)` → files by `sha`, no private repos; `to_results(candidates, query_text, max_results)` → `Result`s |
 | `pipeline.py` | `preview(source, language, llm=)` → `QueryPlan`, stages 1–2 alone; `search(github, source, language, llm=, rank=, max_results=, tags=)`: the whole run, below |
-| `search_api.py` | the request and response models of `/api/search` and its preview, typed in `/openapi.json` |
+| `models.py` | the Pydantic request and response models, typed in `/openapi.json` and shared across adapters |
 
 Tags come in three tiers, APIs (imports and calls), then structures (own
 `def`/`class` names and `lambda`), then a few words from each docstring and each
@@ -284,7 +284,7 @@ POST /api/search   {"source": "...", "language": "python", "max_results": 10}
    "github": {"syntactic": <search/code body, without private items>, ...}}
 ```
 
-The response is typed: `SearchResponse` (`search_api.py`) shows up in
+The response is typed: `SearchResponse` (`models.py`) shows up in
 `/openapi.json`, and the route validates against it. Private repos are never
 named, not in `results`, not in `skipped`, and their items are removed from
 `github`; `private_excluded` only counts them. The bare proxy
@@ -438,8 +438,8 @@ first. Each tag has a `kind`, the #19 query it feeds (`syntactic`, `conceptual` 
 model added it. The code sets `source`, not the model. A snippet declared in
 another language goes without tiers, because the extractor is Python-only.
 
-It lives in `llm_tags.py` (client, prompt, `TagSet`, `LlmTagError`), `tags_api.py`
-(dependency, request/response models, error handler) and the route in `app.py`.
+It lives in `llm/` (`GeminiClient`, `TagSet`, `LlmError`), `models.py`
+(request/response models), and the route and error handler in `app.py`.
 Merging the list with the tags the user edits is #22's.
 
 ```
@@ -512,11 +512,10 @@ lines with its file's line numbers so the model can point at them, and the
 cleaning clips every range to the lines it saw. Each result's code is cut at
 `MAX_CANDIDATE_CHARS`, on whole lines.
 
-It lives in `result_explanations.py` (prompt, schema, cleaning), the models in
-`search_api.py`, and the route in `app.py`. The call goes through the tag
-service's `generate()`, so the configuration, the errors and their codes are
-the LLM tag service's (above), quota included: each search now spends two model
-calls, the tags and this one. A failure here leaves the results untouched.
+It lives in `llm/` (the `explain_results` operation on `GeminiClient`), the models in
+`models.py`, and the route in `app.py`. Both tags and explanations share the same
+client configuration and `LlmError` codes (above), quota included: each search now spends two model
+calls, the tags and this one. A failure here leaves the results untouched (without `"fallback": "grep"`).
 
 Measured on `gemini-3.5-flash-lite` with a 15-line snippet and 10 results of
 5–59 lines (#43): about 3 s (median of 4 runs), 5.1k tokens in and 0.8k out.
