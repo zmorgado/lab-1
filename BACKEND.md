@@ -435,8 +435,9 @@ it, and sends the model both the code and those tiers. The model keeps the seeds
 worth searching for, adds what they miss, and returns one list, most relevant
 first. Each tag has a `kind`, the #19 query it feeds (`syntactic`, `conceptual` or
 `paradigm`), and a `source`: `seed` if it was already among the tiers, `llm` if the
-model added it. The code sets `source`, not the model. A snippet declared in
-another language goes without tiers, because the extractor is Python-only.
+model added it. The code sets `source`, not the model. Only Python is supported
+for now: a snippet declared in, detected as, or inferred by the model as another
+language is rejected with `422` (`unsupported_language`).
 
 It lives in `llm/` (`GeminiClient`, `TagSet`, `LlmError`), `models.py`
 (request/response models), and the route and error handler in `app.py`.
@@ -475,6 +476,7 @@ provider outage).
 | `code` | HTTP | Meaning |
 | --- | --- | --- |
 | `empty_source` | 422 | Nothing to extract from |
+| `unsupported_language` | 422 | Declared or detected language is not Python |
 | `llm_not_configured` | 503 | No key: the service is missing `GEMINI_API_KEY` (configuration, not a provider outage) |
 | `llm_auth` | 502 | Our key was rejected (not 401: it is not the user's credential) |
 | `llm_quota_exhausted` | 429 | Free-tier quota spent; `Retry-After` is forwarded |
@@ -482,7 +484,7 @@ provider outage).
 | `llm_malformed_response` | 502 | The model answered something unparseable |
 | `llm_request_failed` | 502 | Anything else |
 
-Everything but `empty_source` also carries `"fallback": "grep"`, so the client can
+Everything except `empty_source` and `unsupported_language` also carries `"fallback": "grep"`, so the client can
 carry on with grep tags alone. Nothing is retried: on failure the client falls
 back to grep, and a 429 forwards `Retry-After`.
 

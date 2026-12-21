@@ -33,8 +33,15 @@ from snippet_search.llm import (
     TagSet,
 )
 from snippet_search.pipeline import (
+    ERROR_INVALID_TAG,
+    ERROR_NOTHING_TO_SEARCH,
+    ERROR_UNSUPPORTED_LANGUAGE,
     QUERY_TIERS,
     CandidateFile,
+    PlannedQuery,
+    SearchError,
+    SelectedTag,
+    prepare_search,
     rank_candidates,
     search,
     warmup_ranker,
@@ -471,3 +478,188 @@ def test_warmup_ranker_loads_unixcoder(monkeypatch: pytest.MonkeyPatch) -> None:
     warmup_ranker()
 
     assert called == [True]
+
+
+def test_prepare_search_builds_seed_tags_pool_and_tiers_query_without_llm() -> None:
+    plan = prepare_search(INSERT_SORTED)
+
+    assert plan.llm_tags is None
+    assert plan.llm_error is None
+    assert plan.tiers.is_fallback is False
+    assert [(t.text, t.kind, t.source, t.selected) for t in plan.pool] == [
+        ("insert_sorted", QUERY_TIERS, SOURCE_SEED, True),
+        ("value", QUERY_TIERS, SOURCE_SEED, True),
+        ("into", QUERY_TIERS, SOURCE_SEED, True),
+        ("insert", QUERY_TIERS, SOURCE_SEED, True),
+    ]
+    assert plan.planned_queries() == (
+        PlannedQuery(
+            kind=QUERY_TIERS,
+            tags=("insert_sorted", "value", "into", "insert"),
+            dropped=(),
+            q="insert_sorted value into insert language:python",
+        ),
+    )
+    assert plan.anchors == ("insert", "insert_sorted")
+
+    broken = 'def rank(items):\n    """Cosine ranking."""\n    return sorted(items\n'
+    broken_plan = prepare_search(broken)
+    assert broken_plan.tiers.is_fallback is True
+    assert broken_plan.planned_queries()[0].tags == ("rank", "cosine", "ranking", "sorted")
+
+
+def test_prepare_search_merges_client_llm_tags_into_weighted_pool_and_queries() -> None:
+    client_tags = [
+        SelectedTag("insert", KIND_SYNTACTIC),
+        SelectedTag('say "bisect"', KIND_CONCEPTUAL),
+        SelectedTag("INSERT", KIND_PARADIGM),
+        SelectedTag("bisect_left", KIND_PARADIGM),
+    ]
+
+    plan = prepare_search(INSERT_SORTED, llm_tags=client_tags)
+
+    assert plan.llm_tags is not None
+    assert [(t.text, t.kind, t.source) for t in plan.llm_tags.tags] == [
+        ("insert", KIND_SYNTACTIC, SOURCE_SEED),
+        ("say bisect", KIND_CONCEPTUAL, SOURCE_LLM),
+        ("bisect_left", KIND_PARADIGM, SOURCE_LLM),
+    ]
+    assert [(t.text, t.kind, t.source, t.selected) for t in plan.pool] == [
+        ("say bisect", KIND_CONCEPTUAL, SOURCE_LLM, True),
+        ("insert_sorted", KIND_SYNTACTIC, SOURCE_SEED, False),
+        ("value", KIND_CONCEPTUAL, SOURCE_SEED, False),
+        ("into", KIND_CONCEPTUAL, SOURCE_SEED, False),
+        ("insert", KIND_SYNTACTIC, SOURCE_SEED, True),
+        ("bisect_left", KIND_PARADIGM, SOURCE_LLM, True),
+    ]
+    assert plan.planned_queries() == (
+        PlannedQuery(kind=KIND_SYNTACTIC, tags=("insert",), dropped=(), q="insert language:python"),
+        PlannedQuery(
+            kind=KIND_CONCEPTUAL,
+            tags=("say bisect",),
+            dropped=(),
+            q='"say bisect" language:python',
+        ),
+        PlannedQuery(
+            kind=KIND_PARADIGM,
+            tags=("bisect_left",),
+            dropped=(),
+            q="bisect_left language:python",
+        ),
+    )
+    assert plan.anchors == ("insert", "insert_sorted", "say bisect", "bisect_left")
+
+
+def test_prepare_search_with_client_llm_tags_rescues_snippet_without_ast_seeds() -> None:
+    snippet = "x = 1\nprint(x)\n"
+
+    with pytest.raises(SearchError) as exc:
+        prepare_search(snippet)
+    assert exc.value.code == ERROR_NOTHING_TO_SEARCH
+
+    plan = prepare_search(snippet, llm_tags=[SelectedTag("assignment", KIND_CONCEPTUAL)])
+    assert plan.planned_queries() == (
+        PlannedQuery(
+            kind=KIND_CONCEPTUAL,
+            tags=("assignment",),
+            dropped=(),
+            q="assignment language:python",
+        ),
+    )
+    assert plan.anchors == ("assignment",)
+
+
+async def test_prepare_search_with_confirmed_tags_tracks_dropped_and_feeds_rank_candidates() -> None:
+    confirmed = [
+        *(SelectedTag(f"term{n}", KIND_SYNTACTIC) for n in range(7)),
+        SelectedTag("bisect", KIND_PARADIGM),
+    ]
+
+    plan = prepare_search(INSERT_SORTED, tags=confirmed)
+
+    assert plan.pool == ()
+    assert plan.planned_queries() == (
+        PlannedQuery(
+            kind=KIND_SYNTACTIC,
+            tags=tuple(f"term{n}" for n in range(6)),
+            dropped=("term6",),
+            q="term0 term1 term2 term3 term4 term5 language:python",
+        ),
+        PlannedQuery(kind=KIND_PARADIGM, tags=("bisect",), dropped=(), q="bisect language:python"),
+    )
+
+    source = (FIXTURES / "cpython_bisect.py.txt").read_text(encoding="utf-8")
+    candidate = CandidateFile.from_location(
+        repo="example-org/sorting-utils",
+        path="lib/bisect.py",
+        html_url=f"https://github.com/example-org/sorting-utils/blob/{REF}/lib/bisect.py",
+        ref=REF,
+        queries=tuple(kind for kind, _ in plan.queries),
+        code=source,
+    )
+
+    outcome = await rank_candidates(
+        INSERT_SORTED,
+        [candidate],
+        anchors=plan.anchors,
+        query_text=plan.query_text(),
+        rank=StubRanker(),
+    )
+
+    assert len(outcome.results) == 4
+    assert [(q.kind, q.q) for q in outcome.results[0].queries] == [
+        (KIND_SYNTACTIC, "term0 term1 term2 term3 term4 term5 language:python"),
+        (KIND_PARADIGM, "bisect language:python"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_code"),
+    [
+        ({"language": "Go"}, ERROR_UNSUPPORTED_LANGUAGE),
+        ({"llm_tags": [SelectedTag("sorted", QUERY_TIERS)]}, ERROR_INVALID_TAG),
+        ({"llm_tags": [SelectedTag("sorted", "semantic")]}, ERROR_INVALID_TAG),
+        ({"llm_tags": [SelectedTag("x" * 101, KIND_CONCEPTUAL)]}, ERROR_INVALID_TAG),
+        (
+            {
+                "llm_tags": [SelectedTag("sorted", KIND_SYNTACTIC)],
+                "tags": [SelectedTag("sorted", KIND_SYNTACTIC)],
+            },
+            ERROR_INVALID_TAG,
+        ),
+    ],
+    ids=["unsupported_language", "tiers_in_llm_tags", "unknown_kind", "too_long", "both_tags_args"],
+)
+def test_prepare_search_rejects_invalid_inputs(kwargs: dict, expected_code: str) -> None:
+    with pytest.raises(SearchError) as exc:
+        prepare_search(INSERT_SORTED, **kwargs)
+
+    assert exc.value.code == expected_code
+
+
+@pytest.mark.parametrize(
+    "foreign_source",
+    [
+        "function rank(items) {\n  return items.sort();\n}",
+        "package main\n\nfunc main() {}",
+        "pub fn solve(x: i32) -> i32 {\n    let mut y = x;\n    y\n}",
+        "#include <vector>\n",
+    ],
+    ids=["js", "go", "rust", "cpp"],
+)
+def test_prepare_search_rejects_non_python_source_even_with_default_language(
+    foreign_source: str,
+) -> None:
+    for kwargs in ({}, {"tags": [SelectedTag("sort", KIND_SYNTACTIC)]}):
+        with pytest.raises(SearchError) as exc:
+            prepare_search(foreign_source, **kwargs)
+        assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE
+
+
+def test_prepare_search_rejects_tag_set_with_non_python_language() -> None:
+    foreign = TagSet(tags=(Tag("insert", KIND_SYNTACTIC, SOURCE_SEED),), language="JavaScript")
+
+    with pytest.raises(SearchError) as exc:
+        prepare_search(INSERT_SORTED, llm_tags=foreign)
+
+    assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE

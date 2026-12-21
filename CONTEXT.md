@@ -20,6 +20,10 @@ _Avoid_: Model tags, keyword list
 The weighted list of up to 20 candidate tags combining the Tag Set and discarded Seed Tags for user review before searching.
 _Avoid_: Tag dictionary, tag cache
 
+**Query Plan**:
+The pre-search plan produced from a Snippet: its Seed Tags, optional Tag Pool, built GitHub code-search queries (with dropped tags), and AST anchors, computed before spending any GitHub budget.
+_Avoid_: Search preview, draft queries
+
 **Candidate File**:
 A public GitHub source file deduplicated by content `sha`, carrying its public locations and optional commit `ref` or inline code before subtree isolation.
 _Avoid_: Search item, raw hit
