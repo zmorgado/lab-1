@@ -48,6 +48,11 @@ class PoolTag:
     source: str
     selected: bool
 
+    @property
+    def tag(self) -> str:
+        """Alias de `text` para validar `PoolTagOut` directo con `from_attributes`."""
+        return self.text
+
 
 @dataclass(frozen=True)
 class _Seed:

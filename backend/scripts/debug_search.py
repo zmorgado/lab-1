@@ -128,7 +128,9 @@ async def main(source: str) -> None:
 
     for run in outcome.queries:
         print(f"query:    [{run.kind}] {run.query.q}" + (f"  ({run.error})" if run.error else ""))
-    print(f"llm:      {outcome.llm_tags.as_list() if outcome.llm_tags else outcome.llm_error}")
+    print(
+        f"llm:      {[(t.text, t.kind, t.source) for t in outcome.llm_tags.tags] if outcome.llm_tags else outcome.llm_error}"
+    )
     print(f"snippet:  {outcome.snippet}")
     print(f"anchors:  {list(outcome.anchors)}")
     print(f"rejected: {outcome.rejected}")

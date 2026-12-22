@@ -22,6 +22,7 @@ from snippet_search.github import (
     GitHubError,
 )
 from snippet_search.llm import (
+    ERROR_EMPTY_SOURCE,
     ERROR_LLM_QUOTA,
     KIND_CONCEPTUAL,
     KIND_PARADIGM,
@@ -31,6 +32,14 @@ from snippet_search.llm import (
     LlmError,
     Tag,
     TagSet,
+)
+from snippet_search.models import (
+    ErrorOut,
+    PrepareSearchRequest,
+    PrepareSearchResponse,
+    PreviewResponse,
+    RankResponse,
+    TagsResponse,
 )
 from snippet_search.pipeline import (
     ERROR_INVALID_TAG,
@@ -596,7 +605,7 @@ async def test_prepare_search_with_confirmed_tags_tracks_dropped_and_feeds_rank_
         path="lib/bisect.py",
         html_url=f"https://github.com/example-org/sorting-utils/blob/{REF}/lib/bisect.py",
         ref=REF,
-        queries=tuple(kind for kind, _ in plan.queries),
+        queries=tuple(q.kind for q in plan.queries),
         code=source,
     )
 
@@ -776,3 +785,107 @@ async def test_prepare_search_and_rank_candidates_run_end_to_end_on_gh_cli_hits(
     assert outcome.private_excluded == 1
     assert len(outcome.results) == 4
     assert kinds(outcome.results[0]) == (KIND_SYNTACTIC, KIND_PARADIGM)
+
+
+async def test_domain_outcomes_validate_directly_into_pydantic_models_via_from_attributes() -> None:
+    req = PrepareSearchRequest(
+        source=INSERT_SORTED,
+        llm_tags=[
+            {"tag": "insert", "kind": KIND_SYNTACTIC},
+            {"tag": "bisect", "kind": KIND_PARADIGM},
+        ],
+    )
+    assert req.llm_selected_tags() == [
+        SelectedTag("insert", KIND_SYNTACTIC),
+        SelectedTag("bisect", KIND_PARADIGM),
+    ]
+    assert req.confirmed_tags() is None
+
+    plan = prepare_search(INSERT_SORTED, llm_tags=req.llm_selected_tags())
+    mcp_plan = PrepareSearchResponse.model_validate(plan)
+    web_preview = PreviewResponse.model_validate(plan)
+    tags_out = TagsResponse.model_validate(plan.llm_tags)
+
+    assert mcp_plan.tiers.apis == ["insert"]
+    assert mcp_plan.tiers.structures == ["insert_sorted"]
+    assert mcp_plan.anchors == list(plan.anchors)
+    assert mcp_plan.is_fallback is False
+    assert [p.tag for p in mcp_plan.pool if p.selected] == ["insert", "bisect"]
+    assert web_preview.pool == mcp_plan.pool
+    assert web_preview.queries == mcp_plan.queries
+    assert web_preview.llm.error is None
+    assert [t.tag for t in tags_out.tags] == ["insert", "bisect"]
+
+    source = (FIXTURES / "cpython_bisect.py.txt").read_text(encoding="utf-8")
+    outcome = await rank_candidates(
+        INSERT_SORTED,
+        [
+            {
+                "repo": "example-org/sorting-utils",
+                "path": "lib/bisect.py",
+                "ref": REF,
+                "sha": "sha-sorting",
+                "code": source,
+                "queries": [KIND_SYNTACTIC],
+            },
+            {
+                "repo": "example-org/private-only",
+                "path": "secret.py",
+                "sha": "sha-private",
+                "private": True,
+            },
+        ],
+        anchors=plan.anchors,
+        query_text=plan.query_text(),
+        rank=StubRanker(),
+    )
+    rank_out = RankResponse.model_validate(outcome)
+
+    assert rank_out.private_excluded == 1
+    assert rank_out.snippet.category == "function"
+    assert len(rank_out.results) == 4
+    assert rank_out.results[0].queries[0].kind == KIND_SYNTACTIC
+
+
+async def test_actionable_errors_give_recovery_guidance_and_validate_into_error_out() -> None:
+    with pytest.raises(SearchError) as no_seeds:
+        prepare_search("x = 1\nprint(x)\n")
+    assert no_seeds.value.code == ERROR_NOTHING_TO_SEARCH
+    assert "llm_tags" in no_seeds.value.message
+
+    with pytest.raises(SearchError) as empty_confirmed:
+        prepare_search(INSERT_SORTED, tags=[])
+    assert empty_confirmed.value.code == ERROR_NOTHING_TO_SEARCH
+    assert "non-empty tag" in empty_confirmed.value.message
+
+    with pytest.raises(SearchError) as quoted_tag:
+        prepare_search(INSERT_SORTED, tags=[SelectedTag('say "hi"', KIND_CONCEPTUAL)])
+    assert quoted_tag.value.code == ERROR_INVALID_TAG
+    assert "double quote" in quoted_tag.value.message
+    assert "quoted automatically" in quoted_tag.value.message
+
+    with pytest.raises(SearchError) as mixed_kinds:
+        prepare_search(
+            INSERT_SORTED,
+            tags=[SelectedTag("insert", QUERY_TIERS), SelectedTag("bisect", KIND_PARADIGM)],
+        )
+    assert mixed_kinds.value.code == ERROR_INVALID_TAG
+    for kind in (KIND_SYNTACTIC, KIND_CONCEPTUAL, KIND_PARADIGM):
+        assert kind in mixed_kinds.value.message
+
+    with pytest.raises(SearchError) as empty_rank:
+        await rank_candidates("   \n  ", [], rank=StubRanker())
+    assert empty_rank.value.code == ERROR_EMPTY_SOURCE
+    assert "empty" in empty_rank.value.message.lower()
+
+    with pytest.raises(SearchError) as foreign_rank:
+        await rank_candidates("function f() { return 1; }", [], rank=StubRanker())
+    assert foreign_rank.value.code == ERROR_UNSUPPORTED_LANGUAGE
+    assert "Python" in foreign_rank.value.message
+
+    search_err = ErrorOut.model_validate(no_seeds.value)
+    llm_err = ErrorOut.model_validate(LlmError("quota hit", code=ERROR_LLM_QUOTA))
+    gh_err = ErrorOut.model_validate(GitHubError(403, {"message": "rate limit"}))
+    assert search_err.code == ERROR_NOTHING_TO_SEARCH
+    assert llm_err.code == ERROR_LLM_QUOTA and llm_err.message == "quota hit"
+    assert gh_err.code == "rate_limited" and gh_err.message == ERROR_MESSAGES["rate_limited"]

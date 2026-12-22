@@ -19,7 +19,7 @@ import asyncio
 import functools
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
 from .ast_subtrees import SnippetShape, Subtree, UnparseableSource, analyze_snippet, isolate
@@ -30,7 +30,7 @@ from .ast_grep_tags import (
     extract_tags,
     looks_like_other_language,
 )
-from .llm import KINDS, LlmError, TagExtractor, TagSet
+from .llm import ERROR_EMPTY_SOURCE, KINDS, LlmError, TagExtractor, TagSet
 from .query import SearchQuery, build_query
 from .tag_selection import QUERY_TIERS, PoolTag, select
 from .results import (
@@ -83,8 +83,13 @@ class SearchError(Exception):
         self.code = code
 
     @property
+    def message(self) -> str:
+        """Mensaje accionable de la falla, alineado con `LlmError` y `GitHubError`."""
+        return str(self)
+
+    @property
     def body(self) -> dict[str, str]:
-        return {"code": self.code, "message": str(self)}
+        return {"code": self.code, "message": self.message}
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,7 @@ class QueryPlan:
 
     tiers: Tiers
     selected: tuple[SelectedTag, ...]
-    queries: tuple[tuple[str, SearchQuery], ...]
+    search_queries: tuple[tuple[str, SearchQuery], ...]
     # Las anclas del criterio B: APIs y estructuras del AST, y los tags que no
     # salen de el (los del LLM, o los confirmados)
     anchors: tuple[str, ...]
@@ -121,37 +126,27 @@ class QueryPlan:
     llm_tags: TagSet | None = None
     llm_error: str | None = None
 
-    def planned_queries(self) -> tuple[PlannedQuery, ...]:
+    @property
+    def queries(self) -> tuple[PlannedQuery, ...]:
         """Las queries por tipo en orden, incluyendo los tags seleccionados que no entraron."""
-        built = dict(self.queries)
+        built = dict(self.search_queries)
         kinds = [kind for kind in TAG_KINDS if any(t.kind == kind for t in self.selected)]
         return tuple(self._planned_query(kind, built.get(kind)) for kind in kinds)
 
+    def planned_queries(self) -> tuple[PlannedQuery, ...]:
+        return self.queries
+
+    @property
+    def is_fallback(self) -> bool:
+        return self.tiers.is_fallback
+
+    @property
+    def llm(self) -> dict[str, str | None]:
+        return {"error": self.llm_error}
+
     def query_text(self) -> dict[str, str]:
         """Mapa `{kind: q}` listo para pasar a `rank_candidates`."""
-        return {kind: query.q for kind, query in self.queries}
-
-    def as_preview(self) -> dict[str, Any]:
-        """La forma que devuelve /api/search/preview. Lo que no entro en una
-        query por el tope de tags o de largo se informa, no se pierde (#22)."""
-        return {
-            "pool": [
-                {"tag": t.text, "kind": t.kind, "source": t.source, "selected": t.selected}
-                for t in self.pool
-            ],
-            "queries": [
-                {
-                    "kind": q.kind,
-                    "tags": list(q.tags),
-                    "dropped": list(q.dropped),
-                    # Sin nada que entre, ese tipo no corre query
-                    "q": q.q,
-                }
-                for q in self.planned_queries()
-            ],
-            "llm": {"error": self.llm_error},
-            "is_fallback": self.tiers.is_fallback,
-        }
+        return {kind: query.q for kind, query in self.search_queries}
 
     def _planned_query(self, kind: str, query: SearchQuery | None) -> PlannedQuery:
         fitted = query.tags if query else ()
@@ -232,6 +227,14 @@ class QueryRun:
     body: Any = None
     error: str | None = None
 
+    @property
+    def tags(self) -> tuple[str, ...]:
+        return self.query.tags
+
+    @property
+    def q(self) -> str:
+        return self.query.q
+
 
 @dataclass(frozen=True)
 class SearchOutcome:
@@ -251,30 +254,17 @@ class SearchOutcome:
     private_excluded: int = 0
     rejected: dict[str, int] = field(default_factory=dict)
 
-    def as_dict(self) -> dict[str, Any]:
+    @property
+    def llm(self) -> dict[str, Any]:
         return {
-            "tiers": {
-                "apis": list(self.tiers.apis),
-                "structures": list(self.tiers.structures),
-                "domain": list(self.tiers.domain),
-            },
-            "queries": [
-                {"kind": r.kind, "tags": list(r.query.tags), "q": r.query.q, "error": r.error}
-                for r in self.queries
-            ],
-            "llm": {
-                "tags": self.llm_tags.as_list() if self.llm_tags else None,
-                "error": self.llm_error,
-            },
-            "snippet": asdict(self.snippet),
-            "anchors": list(self.anchors),
-            "results": [asdict(r) for r in self.results],
-            "rejected": self.rejected,
-            "skipped": [asdict(s) for s in self.skipped],
-            "private_excluded": self.private_excluded,
-            # Las respuestas crudas de search/code, sin los items privados
-            "github": {r.kind: without_private(r.body) for r in self.queries},
+            "tags": self.llm_tags.tags if self.llm_tags else None,
+            "error": self.llm_error,
         }
+
+    @property
+    def github(self) -> dict[str, Any]:
+        # Las respuestas crudas de search/code, sin los items privados
+        return {r.kind: without_private(r.body) for r in self.queries}
 
 
 def prepare_search(
@@ -294,7 +284,9 @@ def prepare_search(
     """
     if llm_tags is not None and tags is not None:
         raise SearchError(
-            "Cannot combine 'llm_tags' and confirmed 'tags' in the same plan.",
+            "Cannot combine 'llm_tags' and confirmed 'tags' in the same call. "
+            "Pass 'llm_tags' to merge semantic tags with AST seed tags into a pool, "
+            "or pass 'tags' alone to build queries from final confirmed tags.",
             ERROR_INVALID_TAG,
         )
     if tags is not None:
@@ -396,6 +388,19 @@ async def rank_candidates(
     raw.githubusercontent.com cuando traen `ref`, aisla subarboles con tree-sitter
     y los rankea con UniXcoder en un thread aparte.
     """
+    if not source.strip():
+        raise SearchError(
+            "The target snippet is empty. Provide non-empty Python source code "
+            "in 'source' before ranking candidates.",
+            ERROR_EMPTY_SOURCE,
+        )
+    if looks_like_other_language(source):
+        raise SearchError(
+            "The snippet appears to be written in a non-Python language, and only "
+            "Python snippets are supported. Provide Python source code to extract "
+            "tags and rank candidates.",
+            ERROR_UNSUPPORTED_LANGUAGE,
+        )
     if (
         isinstance(files, Sequence)
         and not isinstance(files, (str, bytes))
@@ -446,7 +451,7 @@ async def search(
     sobre esos y no vuelve a llamar al LLM (#38).
     """
     plan = await preview(source, language, llm=llm, tags=tags)
-    tiers, queries, anchors = plan.tiers, plan.queries, plan.anchors
+    tiers, queries, anchors = plan.tiers, plan.search_queries, plan.anchors
 
     runs, rate_limit = await _run_queries(github, list(queries))
     files, private_excluded = merge_files(
@@ -579,7 +584,8 @@ def ensure_supported_language(language: str) -> str:
     normalized = language.strip().lower()
     if normalized not in SUPPORTED_LANGUAGES:
         raise SearchError(
-            f"Only Python snippets are supported for now, not {language!r}.",
+            f"Unsupported language {language!r}: only Python snippets ('python') are supported. "
+            "Provide Python source code with language='python'.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
     return normalized
@@ -589,20 +595,29 @@ def extract_python_tags(source: str) -> Tiers:
     """Saca los Seed Tags de Python o falla con `unsupported_language` si es otro lenguaje."""
     if looks_like_other_language(source):
         raise SearchError(
-            "Only Python snippets are supported for now.",
+            "The snippet appears to be written in a non-Python language, and only "
+            "Python snippets are supported. Provide Python source code to extract "
+            "tags and rank candidates.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
     return extract_tags(source)
 
 
 def _searchable(
-    queries: list[tuple[str, SearchQuery]],
+    queries: list[tuple[str, SearchQuery]], *, confirmed: bool = False
 ) -> tuple[tuple[str, SearchQuery], ...]:
     if not queries:
-        raise SearchError(
-            "The snippet has no distinctive terms to search for.",
-            ERROR_NOTHING_TO_SEARCH,
+        message = (
+            "No confirmed tags produced a searchable query. Pass at least one "
+            "non-empty tag using kinds 'syntactic', 'conceptual', 'paradigm' "
+            "(or 'tiers' alone)."
+            if confirmed
+            else "The snippet has no distinctive terms to build a search query. "
+            "Expand semantic tags from the snippet's intent and retry with "
+            "'llm_tags' (kinds: 'syntactic', 'conceptual', 'paradigm'), or ask "
+            "the user for a fuller Python function or class."
         )
+        raise SearchError(message, ERROR_NOTHING_TO_SEARCH)
     return tuple(queries)
 
 
@@ -632,13 +647,17 @@ def _coerce_llm_tags(
     for tag in llm_tags:
         if tag.kind not in KINDS:
             raise SearchError(
-                f"Unknown LLM tag kind {tag.kind!r}: expected one of {', '.join(KINDS)}.",
+                f"Invalid LLM tag kind {tag.kind!r} for tag {tag.text!r}: expected "
+                f"one of {', '.join(KINDS)}. Retry 'llm_tags' using only "
+                "'syntactic', 'conceptual', or 'paradigm'.",
                 ERROR_INVALID_TAG,
             )
         cleaned = tag.text.replace('"', "").strip()
         if len(cleaned) > MAX_TAG_LENGTH:
             raise SearchError(
-                f"A tag can be at most {MAX_TAG_LENGTH} characters long.",
+                f"Tag {cleaned[:30]!r}... is {len(cleaned)} characters long "
+                f"(maximum is {MAX_TAG_LENGTH}). Shorten it to a single identifier "
+                "or a 1-3 word phrase and retry.",
                 ERROR_INVALID_TAG,
             )
     return TagSet.from_pairs(
@@ -676,33 +695,46 @@ def _confirmed_plan(source: str, language: str, tags: Sequence[SelectedTag]) -> 
     # requests de code search que gasta una busqueda
     if QUERY_TIERS in kinds and len(kinds) > 1:
         raise SearchError(
-            f"Tags of kind {QUERY_TIERS!r} can't be mixed with {', '.join(KINDS)}.",
+            f"Cannot mix {QUERY_TIERS!r} tags with semantic kinds ({', '.join(KINDS)}) "
+            "because a search runs at most three queries. Assign all tags to "
+            "'syntactic', 'conceptual', or 'paradigm', or send only 'tiers' tags.",
             ERROR_INVALID_TAG,
         )
     queries = _queries_per_kind(selected, TAG_KINDS, normalized)
     tiers = extract_python_tags(source)
     anchors = _anchors(tiers, [tag.text for tag in selected])
-    return QueryPlan(tiers, selected, _searchable(queries), anchors)
+    return QueryPlan(tiers, selected, _searchable(queries, confirmed=True), anchors)
 
 
 def _valid_text(tag: SelectedTag) -> str:
     """El texto del tag, o un 422 antes de llamar a GitHub."""
     text = tag.text.strip()
     if not text:
-        raise SearchError("A confirmed tag is empty.", ERROR_INVALID_TAG)
+        raise SearchError(
+            "A confirmed tag is empty or whitespace-only. Remove blank tags or "
+            "replace them with a concrete identifier or domain term.",
+            ERROR_INVALID_TAG,
+        )
     if len(text) > MAX_TAG_LENGTH:
         raise SearchError(
-            f"A tag can be at most {MAX_TAG_LENGTH} characters long.", ERROR_INVALID_TAG
+            f"Tag {text[:30]!r}... is {len(text)} characters long "
+            f"(maximum is {MAX_TAG_LENGTH}). Shorten it to a single identifier "
+            "or a 1-3 word phrase and retry.",
+            ERROR_INVALID_TAG,
         )
     if tag.kind not in TAG_KINDS:
         raise SearchError(
-            f"Unknown tag kind {tag.kind!r}: expected one of {', '.join(TAG_KINDS)}.",
+            f"Unknown tag kind {tag.kind!r} for tag {text!r}: expected one of "
+            f"{', '.join(TAG_KINDS)}. Use 'syntactic', 'conceptual', or 'paradigm' "
+            "(or 'tiers' alone for AST-only search).",
             ERROR_INVALID_TAG,
         )
     # Las comillas ya delimitan las frases de varias palabras en 'q'
     if '"' in text:
         raise SearchError(
-            f"The tag {text!r} has a double quote, which would break the query.",
+            f"The tag {text!r} contains a double quote ('\"'), which breaks GitHub "
+            "query quoting. Remove double quotes from the tag text; multi-word "
+            "phrases are quoted automatically.",
             ERROR_INVALID_TAG,
         )
     return text
