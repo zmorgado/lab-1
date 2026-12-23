@@ -13,8 +13,10 @@ from snippet_search.results import (
     Location,
     MergedFile,
     ResultQuery,
+    extract_ref,
     merge_files,
     to_results,
+    without_private,
 )
 
 from conftest import SEARCH_BODY
@@ -204,3 +206,102 @@ def test_a_result_carries_every_repo_and_the_text_of_each_query_that_found_it() 
 
 def test_nothing_ranked_gives_an_explicit_empty_result() -> None:
     assert to_results([], QUERY_TEXT, max_results=10) == ()
+
+
+# --- formatos unificados (REST, gh CLI, MCP) ---------------------------------
+
+
+def test_gh_cli_json_arrays_merge_with_rest_bodies_by_sha_and_drop_is_private() -> None:
+    rest_hit = {
+        "path": "lib/bisect.py",
+        "sha": SHA,
+        "url": f"https://api.github.com/repositories/1/contents/lib/bisect.py?ref=rest-sha",
+        "html_url": "https://github.com/example-org/rest-repo/blob/rest-sha/lib/bisect.py",
+        "repository": {"full_name": "example-org/rest-repo", "private": False},
+    }
+    gh_public = {
+        "path": "vendor/bisect.py",
+        "sha": SHA,
+        "url": "https://github.com/example-org/gh-fork/blob/gh-commit/vendor/bisect.py",
+        "repository": {"nameWithOwner": "example-org/gh-fork", "isPrivate": False},
+    }
+    gh_private = {
+        "path": "secret/bisect.py",
+        "sha": "private-only-sha",
+        "url": "https://github.com/example-org/private-gh/blob/main/secret/bisect.py",
+        "repository": {"nameWithOwner": "example-org/private-gh", "isPrivate": True},
+    }
+    internal_hit = {
+        "path": "internal/bisect.py",
+        "sha": "internal-only-sha",
+        "url": "https://github.com/example-org/internal-corp/blob/main/internal/bisect.py",
+        "repository": {"nameWithOwner": "example-org/internal-corp", "visibility": "internal"},
+    }
+
+    files, private_excluded = merge_files(
+        [(KIND_SYNTACTIC, body(rest_hit)), (KIND_CONCEPTUAL, [gh_private, gh_public, internal_hit])],
+        limit=20,
+    )
+
+    assert len(files) == 1
+    merged = files[0]
+    assert merged.sha == SHA
+    assert merged.queries == (KIND_SYNTACTIC, KIND_CONCEPTUAL)
+    assert merged.ref == "rest-sha"
+    assert merged.locations == (
+        Location(
+            "example-org/rest-repo",
+            "lib/bisect.py",
+            "https://github.com/example-org/rest-repo/blob/rest-sha/lib/bisect.py",
+        ),
+        Location(
+            "example-org/gh-fork",
+            "vendor/bisect.py",
+            "https://github.com/example-org/gh-fork/blob/gh-commit/vendor/bisect.py",
+        ),
+    )
+    assert private_excluded == 2
+
+
+def test_extract_ref_handles_api_urls_blob_urls_branch_slashes_and_encoded_paths() -> None:
+    assert extract_ref({"ref": "abc123", "url": "https://api.github.com/x?ref=other"}) == "abc123"
+    assert (
+        extract_ref({"url": "https://api.github.com/repositories/1/contents/a.py?ref=rest-ref"})
+        == "rest-ref"
+    )
+    assert (
+        extract_ref(
+            {
+                "path": "lib/bisect.py",
+                "url": "https://github.com/org/repo/blob/c5d54aa/lib/bisect.py",
+            },
+            repo="org/repo",
+            path="lib/bisect.py",
+        )
+        == "c5d54aa"
+    )
+    assert (
+        extract_ref(
+            {
+                "path": "src/my file.py",
+                "url": "https://github.com/org/repo/blob/feature/v2/src/my%20file.py",
+            },
+            repo="org/repo",
+            path="src/my file.py",
+        )
+        == "feature/v2"
+    )
+    assert extract_ref({"ref": "../etc"}) is None
+
+
+def test_without_private_filters_both_rest_envelopes_and_gh_cli_lists() -> None:
+    public = {"path": "a.py", "repository": {"nameWithOwner": "org/pub", "isPrivate": False}}
+    priv_rest = {"path": "b.py", "repository": {"full_name": "org/priv", "private": True}}
+    priv_gh = {"path": "c.py", "repository": {"nameWithOwner": "org/priv2", "isPrivate": True}}
+    internal = {"path": "d.py", "repository": {"nameWithOwner": "org/int", "visibility": "internal"}}
+
+    assert without_private({"total_count": 2, "items": [public, priv_rest]}) == {
+        "total_count": 2,
+        "items": [public],
+    }
+    assert without_private([public, priv_gh, internal]) == [public]

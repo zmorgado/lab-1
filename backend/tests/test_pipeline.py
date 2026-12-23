@@ -38,9 +38,11 @@ from snippet_search.pipeline import (
     ERROR_UNSUPPORTED_LANGUAGE,
     QUERY_TIERS,
     CandidateFile,
+    IngestedHits,
     PlannedQuery,
     SearchError,
     SelectedTag,
+    ingest_hits,
     prepare_search,
     rank_candidates,
     search,
@@ -663,3 +665,114 @@ def test_prepare_search_rejects_tag_set_with_non_python_language() -> None:
         prepare_search(INSERT_SORTED, llm_tags=foreign)
 
     assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE
+
+
+def test_ingest_hits_accepts_query_mapping_rest_envelope_and_flat_agent_dicts() -> None:
+    gh_hit = {
+        "path": "lib/bisect.py",
+        "sha": "sha-shared",
+        "url": f"https://github.com/example-org/gh-repo/blob/{REF}/lib/bisect.py",
+        "repository": {"nameWithOwner": "example-org/gh-repo", "isPrivate": False},
+    }
+    gh_private = {
+        "path": "secret/a.py",
+        "sha": "sha-private",
+        "url": f"https://github.com/example-org/secret/blob/{REF}/secret/a.py",
+        "repository": {"nameWithOwner": "example-org/secret", "isPrivate": True},
+    }
+    rest_first = {
+        "path": "other.py",
+        "sha": "sha-other",
+        "url": f"{API}/repositories/2/contents/other.py?ref={REF}",
+        "html_url": f"https://github.com/example-org/other/blob/{REF}/other.py",
+        "repository": {"full_name": "example-org/other", "private": False},
+    }
+    rest_shared = {
+        "path": "lib/bisect.py",
+        "sha": "sha-shared",
+        "url": f"{API}/repositories/1/contents/lib/bisect.py?ref={REF}",
+        "html_url": f"https://github.com/example-org/rest-repo/blob/{REF}/lib/bisect.py",
+        "repository": {"full_name": "example-org/rest-repo", "private": False},
+    }
+
+    ingested = ingest_hits(
+        {
+            KIND_SYNTACTIC: [gh_private, gh_hit],
+            KIND_CONCEPTUAL: {"items": [rest_first, rest_shared]},
+        },
+        limit=1,
+    )
+
+    assert isinstance(ingested, IngestedHits)
+    assert ingested.private_excluded == 1
+    assert len(ingested.files) == 1
+    winner = ingested.files[0]
+    assert winner.sha == "sha-shared"
+    assert winner.queries == (KIND_SYNTACTIC, KIND_CONCEPTUAL)
+    assert winner.ref == REF
+    assert [loc.repo for loc in winner.locations] == [
+        "example-org/gh-repo",
+        "example-org/rest-repo",
+    ]
+
+    flat = ingest_hits(
+        [
+            {
+                "repo": "example-org/inline",
+                "path": "a.py",
+                "ref": REF,
+                "code": "def f():\n    return 1",
+                "queries": [KIND_SYNTACTIC],
+            }
+        ]
+    )
+    assert flat.files[0].locations[0].repo == "example-org/inline"
+    assert flat.files[0].ref == REF
+    assert flat.files[0].code == "def f():\n    return 1"
+    assert flat.files[0].queries == (KIND_SYNTACTIC,)
+
+
+@respx.mock
+async def test_prepare_search_and_rank_candidates_run_end_to_end_on_gh_cli_hits() -> None:
+    plan = prepare_search(
+        INSERT_SORTED,
+        llm_tags=[SelectedTag("insert", KIND_SYNTACTIC), SelectedTag("bisect", KIND_PARADIGM)],
+    )
+    gh_public_sorting = {
+        "path": "lib/bisect.py",
+        "sha": "sha-sorting",
+        "url": f"https://github.com/example-org/sorting-utils/blob/{REF}/lib/bisect.py",
+        "repository": {"nameWithOwner": "example-org/sorting-utils", "isPrivate": False},
+    }
+    gh_private_only = {
+        "path": "secret/bisect.py",
+        "sha": "sha-private-only",
+        "url": f"https://github.com/example-org/private-only/blob/{REF}/secret/bisect.py",
+        "repository": {"nameWithOwner": "example-org/private-only", "isPrivate": True},
+    }
+    gh_hits = {
+        KIND_SYNTACTIC: [gh_private_only, gh_public_sorting],
+        KIND_PARADIGM: [gh_public_sorting],
+    }
+
+    content = (FIXTURES / "cpython_bisect.py.txt").read_bytes()
+    raw_ok = respx.get(
+        f"https://raw.githubusercontent.com/example-org/sorting-utils/{REF}/lib/bisect.py"
+    ).mock(return_value=httpx.Response(200, content=content))
+    raw_private = respx.get(
+        f"https://raw.githubusercontent.com/example-org/private-only/{REF}/secret/bisect.py"
+    ).mock(return_value=httpx.Response(200, content=content))
+
+    outcome = await rank_candidates(
+        INSERT_SORTED,
+        gh_hits,
+        anchors=plan.anchors,
+        query_text=plan.query_text(),
+        rank=StubRanker(),
+    )
+
+    assert not raw_private.called
+    assert "authorization" not in raw_ok.calls.last.request.headers
+    assert outcome.private_excluded == 1
+    assert len(outcome.results) == 4
+    assert kinds(outcome.results[0]) == (KIND_SYNTACTIC, KIND_PARADIGM)
