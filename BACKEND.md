@@ -43,12 +43,14 @@ separate activate step, and `.python-version` pins the interpreter (3.12) so the
 lockfile resolves the same way for everyone.
 
 ```
-uv sync                 # install deps into backend/.venv
-uv run snippet-search   # start the service on 127.0.0.1:8000
-uv run pytest           # run the test suite — exits non-zero on failure
+uv sync                     # install deps into backend/.venv
+uv run snippet-search       # start the HTTP service on 127.0.0.1:8000
+uv run snippet-search-mcp   # start the zero-credential MCP server on stdio
+uv run pytest               # run the test suite — exits non-zero on failure
 ```
 
-`HOST` and `PORT` override the bind address. For auto-reload while developing,
+`HOST` and `PORT` override the bind address (for the HTTP service and for
+`snippet-search-mcp --transport streamable-http`). For auto-reload while developing,
 use uvicorn directly: `uv run uvicorn snippet_search.main:app --reload`.
 
 **If either command dies with `ModuleNotFoundError: No module named
@@ -190,7 +192,25 @@ them. It lives in `snippet_search/embeddings/`:
 `/api/search` calls it through `pipeline.unixcoder_rank`, which loads the model
 once per process, on the first search that has something to rank. That first
 call downloads `microsoft/unixcoder-base` from Hugging Face (about 500 MB).
+Set `UNIXCODER_MODEL` to load the weights from a local directory instead.
 `torch`, `transformers` and `psutil` are in the dependency list for this stage.
+
+To keep CPU memory bounded (#50), `verify_code_semantics` encodes the query
+once and encodes each candidate one at a time without padding to `max_length`.
+Measured on 2026-12-29 on Apple Silicon (CPU only) across 50 real functions from
+`tests/fixtures/` via `scripts/benchmark_50.py`:
+
+| Mode | Wall time | Peak RSS | Max score diff | Same rank order |
+| --- | --- | --- | --- | --- |
+| Serial, no padding (#50) | 3.28 s (2.57 s in parity run) | 757.5 MiB (0.794 GB) | 4.47e-07 | Yes |
+| Legacy batch of 50, padded to 1023 | 13.23 s | 3.4–5.9 GB (prior #50 baseline) | baseline | baseline |
+
+Run the benchmark and parity check by hand:
+
+```
+uv run python scripts/benchmark_50.py
+uv run python scripts/benchmark_50.py --check-parity
+```
 
 To see a score by hand, compare two files:
 
@@ -522,6 +542,33 @@ calls, the tags and this one. A failure here leaves the results untouched (witho
 Measured on `gemini-3.5-flash-lite` with a 15-line snippet and 10 results of
 5–59 lines (#43): about 3 s (median of 4 runs), 5.1k tokens in and 0.8k out.
 50 results took 8.6 s.
+
+## MCP server
+
+`snippet_search/mcp_server.py` (`uv run snippet-search-mcp`) exposes the core
+engine over MCP with **zero credentials**: it calls
+`load_settings(require_github_token=False)`, so neither `GITHUB_TOKEN` nor
+`GEMINI_API_KEY` is required, and it never calls `gh`.
+
+| Tool | What it runs |
+| --- | --- |
+| `prepare_search` | `pipeline.prepare_search(...)` — deterministic Seed Tags, optional `llm_tags` merge or confirmed `tags` validation, Tag Pool, Query Plan and AST `anchors` |
+| `rank_candidates` | `pipeline.rank_candidates(...)` — hit ingestion (`gh api search/code`, `gh search code --json`, GitHub MCP, or inline `code`), private exclusion, serial `raw.githubusercontent.com` fetches, tree-sitter isolation and UniXcoder ranking |
+
+- **Startup warmup.** On lifespan startup the server calls `warmup_ranker()` in a
+  worker thread so the first `rank_candidates` call pays no model-load delay.
+  Pass `--no-warmup` (or `MCP_WARMUP=0`) to skip preloading.
+- **Compact default.** `rank_candidates` defaults to `max_results = 5` (keeping
+  the calling agent's context window compact) instead of the web API's `10`.
+- **Empty-result recovery.** When `results` is empty, `RankResponse.hint`
+  explains why (no hits, private-only hits, skipped files, Criterion B anchor
+  filter, length bounds, or category mismatch) so the agent avoids blind retries.
+- **Transports.** Defaults to `stdio`. Pass `--transport streamable-http` (or
+  `MCP_TRANSPORT=streamable-http`) to serve `/mcp` statelessly using `HOST` and
+  `PORT`.
+- **Agent workflow.** See `skills/snippet-search/SKILL.md` for when to invoke
+  the server, how the client expands tags with its own LLM, and how it runs
+  GitHub code search serially with its own credentials.
 
 ## Tests
 

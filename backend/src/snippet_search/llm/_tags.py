@@ -112,6 +112,11 @@ class Tag:
     kind: str
     source: str
 
+    @property
+    def tag(self) -> str:
+        """Alias de `text` para validar `TagItem` directo con `from_attributes`."""
+        return self.text
+
 
 @dataclass(frozen=True)
 class TagSet:
@@ -119,10 +124,6 @@ class TagSet:
 
     tags: tuple[Tag, ...] = ()
     language: str | None = None
-
-    def as_list(self) -> list[dict[str, str]]:
-        """La forma que devuelven /api/tags y /api/search."""
-        return [{"tag": t.text, "kind": t.kind, "source": t.source} for t in self.tags]
 
     @classmethod
     def from_pairs(

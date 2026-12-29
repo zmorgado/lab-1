@@ -7,13 +7,31 @@ mismos contratos tipados.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .llm import ExplainItem
+from .llm import ExplainItem, Explanation
 from .pipeline import MAX_EMBEDDED_SUBTREES, TAG_KINDS, SelectedTag
 from .results import DEFAULT_MAX_RESULTS
+
+
+class DomainModel(BaseModel):
+    """Base para modelos que se validan directo desde dataclasses de dominio."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ErrorOut(DomainModel):
+    code: str = Field(description="Stable machine-readable error code")
+    message: str = Field(description="Actionable explanation of what failed and how to recover")
+
+
+class TiersOut(DomainModel):
+    apis: list[str]
+    structures: list[str]
+    domain: list[str]
 
 # --- tags (#7) ---------------------------------------------------------------
 
@@ -26,7 +44,7 @@ class TagsRequest(BaseModel):
     )
 
 
-class TagItem(BaseModel):
+class TagItem(DomainModel):
     tag: str
     kind: str = Field(description="The query it feeds (#19): syntactic, conceptual or paradigm")
     source: str = Field(
@@ -34,7 +52,7 @@ class TagItem(BaseModel):
     )
 
 
-class TagsResponse(BaseModel):
+class TagsResponse(DomainModel):
     language: str | None
     tags: list[TagItem] = Field(description="Most relevant first")
 
@@ -75,7 +93,7 @@ class SearchRequest(PreviewRequest):
     )
 
 
-class PoolTagOut(BaseModel):
+class PoolTagOut(DomainModel):
     tag: str
     kind: str = Field(description="The query it feeds")
     source: str = Field(description="'seed' from the AST, 'llm' from the model")
@@ -84,7 +102,7 @@ class PoolTagOut(BaseModel):
     )
 
 
-class PreviewQueryOut(BaseModel):
+class PreviewQueryOut(DomainModel):
     kind: str = Field(description="syntactic, conceptual, paradigm, or tiers without the LLM")
     tags: list[str] = Field(description="The selected tags that fit the query, in order")
     dropped: list[str] = Field(
@@ -93,11 +111,11 @@ class PreviewQueryOut(BaseModel):
     q: str | None = Field(description="The search/code query it would send; null if none fit")
 
 
-class PreviewLlmOut(BaseModel):
+class PreviewLlmOut(DomainModel):
     error: str | None = Field(description="The LLM's error code, if it failed")
 
 
-class PreviewResponse(BaseModel):
+class PreviewResponse(DomainModel):
     pool: list[PoolTagOut] = Field(description="Every tag offered; empty when `tags` were sent")
     queries: list[PreviewQueryOut]
     llm: PreviewLlmOut
@@ -106,36 +124,77 @@ class PreviewResponse(BaseModel):
     )
 
 
-class QueryOut(BaseModel):
+class PrepareSearchRequest(BaseModel):
+    source: str = Field(description="The pasted Python snippet, as text")
+    language: str = Field(
+        default="python", description="Only Python for now; case-insensitive"
+    )
+    llm_tags: list[TagIn] | None = Field(
+        default=None,
+        description="Semantic tags expanded by the client's LLM (syntactic, conceptual, paradigm)",
+    )
+    tags: list[TagIn] | None = Field(
+        default=None,
+        description="Final confirmed tags; mutually exclusive with `llm_tags`",
+    )
+
+    def llm_selected_tags(self) -> list[SelectedTag] | None:
+        if self.llm_tags is None:
+            return None
+        return [SelectedTag(t.tag, t.kind) for t in self.llm_tags]
+
+    def confirmed_tags(self) -> list[SelectedTag] | None:
+        if self.tags is None:
+            return None
+        return [SelectedTag(t.tag, t.kind) for t in self.tags]
+
+
+class PrepareSearchResponse(DomainModel):
+    tiers: TiersOut = Field(
+        description="Deterministic Seed Tags extracted from the snippet's AST or text-scan fallback"
+    )
+    pool: list[PoolTagOut] = Field(
+        description="Weighted Tag Pool offered for selection; empty when confirmed `tags` were sent"
+    )
+    queries: list[PreviewQueryOut]
+    anchors: list[str] = Field(
+        description="AST Criterion B anchors to forward to `rank_candidates`"
+    )
+    is_fallback: bool = Field(
+        description="The snippet didn't parse, so the regex extracted the AST tags"
+    )
+
+
+class QueryOut(DomainModel):
     kind: str = Field(description="syntactic, conceptual, paradigm, or tiers without the LLM")
     tags: list[str]
     q: str = Field(description="The search/code query as sent")
     error: str | None = Field(description="Why GitHub rejected it, if it did")
 
 
-class LlmOut(BaseModel):
+class LlmOut(DomainModel):
     tags: list[TagItem] | None
     error: str | None = Field(description="The LLM's error code, if it failed")
 
 
-class SnippetOut(BaseModel):
+class SnippetOut(DomainModel):
     category: str
     fallback: bool
     lines: int
 
 
-class LocationOut(BaseModel):
+class LocationOut(DomainModel):
     repo: str
     path: str
     html_url: str | None
 
 
-class ResultQueryOut(BaseModel):
+class ResultQueryOut(DomainModel):
     kind: str
     q: str
 
 
-class ResultOut(BaseModel):
+class ResultOut(DomainModel):
     rank: int
     score: float = Field(description="UniXcoder cosine against the snippet")
     sha: str
@@ -149,14 +208,31 @@ class ResultOut(BaseModel):
     code: str
 
 
-class SkippedOut(BaseModel):
+class SkippedOut(DomainModel):
     repo: str
     path: str
     reason: str
 
 
-class SearchResponse(BaseModel):
-    tiers: dict[str, list[str]]
+class RankResponse(DomainModel):
+    snippet: SnippetOut
+    results: list[ResultOut] = Field(description="Ranked by score, at most max_results")
+    rejected: dict[str, int]
+    skipped: list[SkippedOut] = Field(description="Public files that could not be used")
+    private_excluded: int = Field(
+        description="Contents found only in private repos: counted, never named"
+    )
+    hint: str | None = Field(
+        default=None,
+        description=(
+            "Actionable recovery guidance when no subtrees survived ranking; "
+            "null when results are present"
+        ),
+    )
+
+
+class SearchResponse(DomainModel):
+    tiers: TiersOut
     queries: list[QueryOut]
     llm: LlmOut
     snippet: SnippetOut
@@ -195,12 +271,19 @@ class ExplainRequest(BaseModel):
         ]
 
 
-class HighlightOut(BaseModel):
+class HighlightOut(DomainModel):
     start: int = Field(description="First file line, inclusive")
     end: int = Field(description="Last file line, inclusive")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _from_tuple(cls, value: Any) -> Any:
+        if isinstance(value, tuple) and len(value) == 2:
+            return {"start": value[0], "end": value[1]}
+        return value
 
-class ExplanationOut(BaseModel):
+
+class ExplanationOut(DomainModel):
     rank: int
     value: str = Field(description="What it offers next to the snippet; code names in backticks")
     suggestion: str = Field(description="What to bring into the snippet; empty if nothing")
@@ -209,7 +292,21 @@ class ExplanationOut(BaseModel):
     )
 
 
-class ExplainResponse(BaseModel):
+class ExplainResponse(DomainModel):
     explanations: list[ExplanationOut] = Field(
         description="In rank order. A result the model didn't explain is missing"
     )
+
+    @classmethod
+    def from_notes(cls, notes: Mapping[int, Explanation]) -> "ExplainResponse":
+        return cls(
+            explanations=[
+                ExplanationOut(
+                    rank=rank,
+                    value=note.value,
+                    suggestion=note.suggestion,
+                    highlights=[HighlightOut.model_validate(span) for span in note.highlights],
+                )
+                for rank, note in sorted(notes.items())
+            ]
+        )

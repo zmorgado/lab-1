@@ -38,8 +38,6 @@ from .llm import (
 from .models import (
     ExplainRequest,
     ExplainResponse,
-    ExplanationOut,
-    HighlightOut,
     PreviewRequest,
     PreviewResponse,
     SearchRequest,
@@ -201,7 +199,7 @@ def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) 
         # Los headers van por el Response inyectado: asi el body sale validado
         # contra SearchResponse y queda tipado en /openapi.json (#35)
         response.headers.update(_rate_limit_headers(outcome.rate_limit))
-        return SearchResponse.model_validate(outcome.as_dict())
+        return SearchResponse.model_validate(outcome)
 
     @app.post("/api/search/preview")
     async def preview_search(llm: LlmDep, payload: PreviewRequest) -> PreviewResponse:
@@ -210,24 +208,14 @@ def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) 
         plan = await preview(
             payload.source, payload.language, llm=llm, tags=payload.selected_tags()
         )
-        return PreviewResponse.model_validate(plan.as_preview())
+        return PreviewResponse.model_validate(plan)
 
     @app.post("/api/search/explain")
     async def explain_results(llm: LlmDep, payload: ExplainRequest) -> ExplainResponse:
         # No es un paso del usuario, pero va aparte de /api/search: asi los
         # resultados no esperan al modelo y una falla del modelo no tira la busqueda
         notes = await llm.explain_results(payload.source, payload.items())
-        return ExplainResponse(
-            explanations=[
-                ExplanationOut(
-                    rank=rank,
-                    value=note.value,
-                    suggestion=note.suggestion,
-                    highlights=[HighlightOut(start=s, end=e) for s, e in note.highlights],
-                )
-                for rank, note in sorted(notes.items())
-            ]
-        )
+        return ExplainResponse.from_notes(notes)
 
     @app.post("/api/tags", response_model=TagsResponse)
     async def extract_tags_route(llm: LlmDep, payload: TagsRequest) -> TagsResponse | Response:
@@ -244,7 +232,7 @@ def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) 
             return _llm_error_response(error, fallback=fallback)
         if result.language:
             ensure_supported_language(result.language)
-        return TagsResponse.model_validate({"language": result.language, "tags": result.as_list()})
+        return TagsResponse.model_validate(result)
 
     @app.get("/api/contents", response_class=PlainTextResponse)
     async def get_file_contents(

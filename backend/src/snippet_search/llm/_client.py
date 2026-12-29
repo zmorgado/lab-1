@@ -55,9 +55,14 @@ class LlmError(RuntimeError):
         self.retry_after = retry_after
 
     @property
+    def message(self) -> str:
+        """Mensaje accionable de la falla, alineado con `GitHubError` y `SearchError`."""
+        return str(self)
+
+    @property
     def body(self) -> dict[str, str]:
         """Cuerpo JSON minimo y estable: `code` y `message`, sin `fallback`."""
-        return {"code": self.code, "message": str(self)}
+        return {"code": self.code, "message": self.message}
 
 
 class TagExtractor(Protocol):
