@@ -18,22 +18,23 @@ Requirements: Python 3.12 with [uv](https://docs.astral.sh/uv/) for the backend,
 
 ### Backend
 
-The service **will not start without a GitHub token**, because `search/code` rejects anonymous requests. The token can come from `GITHUB_TOKEN`, `backend/.env`, or an authenticated `gh` CLI, in that order.
+The service **will not start without a GitHub token**, because `search/code` rejects anonymous requests. The token is resolved from `GITHUB_TOKEN`, `backend/.env`, or an authenticated `gh` CLI, in that order — so if `gh auth status` is already green locally, no env var or `.env` file is needed.
 
 ```sh
 cd backend
 
-# Option A: export the token for this shell
+# Option A: no setup if `gh` CLI is already authenticated (`gh auth status`)
+# Option B: export the token for this shell
 export GITHUB_TOKEN=$(gh auth token)
 
-# Option B: keep it in backend/.env (gitignored)
+# Option C: keep it in backend/.env (gitignored)
 cp .env.example .env   # then fill in GITHUB_TOKEN
 
 uv sync
 uv run snippet-search  # http://127.0.0.1:8000
 ```
 
-`GEMINI_API_KEY` is optional. With it, the model expands the tags and briefly notes the value and addable feature each result might containt in respects to the users snippet; without it, the backend starts normally, the search uses AST tags only, and the explanation step is unavailable. See [`backend/.env.example`](backend/.env.example).
+`GEMINI_API_KEY` is **not required** to run locally. With it, the model expands the tags and briefly notes the value and addable features each result might contain with respect to the user's snippet (using `GEMINI_MODEL`, which defaults to `gemini-flash-lite-latest`). Without it, the backend starts normally, the search uses AST tags only, and the explanation step is unavailable. See [`backend/.env.example`](backend/.env.example).
 
 ### Frontend
 
