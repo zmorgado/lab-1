@@ -15,12 +15,14 @@ dependencies = [
     # textwrap.py de la stdlib); 0.25.2 los recorre bien
     "tree-sitter>=0.25.2,<0.26",
     "tree-sitter-python>=0.25.0",
+    "mcp>=2.4.1,<3",
 ]
 
 # 'uv run snippet-search' levanta el servicio sin tener que recordar el
-# modulo de uvicorn
+# modulo de uvicorn; 'uv run snippet-search-mcp' levanta el servidor MCP
 [project.scripts]
 snippet-search = "snippet_search.main:main"
+snippet-search-mcp = "snippet_search.mcp_server:main"
 
 [dependency-groups]
 dev = [

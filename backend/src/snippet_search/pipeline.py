@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import os
 import textwrap
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
@@ -57,11 +59,14 @@ MAX_TAG_LENGTH: Final = 100
 MAX_CANDIDATE_FILES: Final = 20
 # Techo K de subarboles que llegan a UniXcoder (#18, unixcoder-verificacion.md)
 MAX_EMBEDDED_SUBTREES: Final = 50
+# Default mas chico para MCP: protege la ventana de contexto del agente cliente
+MCP_DEFAULT_MAX_RESULTS: Final = 5
 
 # Los tipos que puede traer un tag confirmado: los del LLM y el de los tiers
 TAG_KINDS: Final[tuple[str, ...]] = (*KINDS, QUERY_TIERS)
 
 UNIXCODER_MODEL: Final = "microsoft/unixcoder-base"
+_UNIXCODER_LOCK = threading.Lock()
 
 # Puntua el snippet contra cada candidato: un coseno por candidato, en orden
 Ranker = Callable[[str, list[str]], list[float]]
@@ -215,6 +220,55 @@ class RankOutcome:
     rejected: dict[str, int] = field(default_factory=dict)
     private_excluded: int = 0
 
+    @property
+    def hint(self) -> str | None:
+        """Guia accionable cuando no sobrevive ningun subarbol; None si hay resultados."""
+        if self.results:
+            return None
+        total_rejected = sum(self.rejected.values())
+        if total_rejected == 0 and not self.skipped:
+            if self.private_excluded > 0:
+                return (
+                    "All candidate hits came from private repositories and were excluded. "
+                    "Broaden your tags toward public standard-library or open-source terms "
+                    "instead of internal names."
+                )
+            return (
+                "No public candidate files were provided. If GitHub code search returned "
+                "zero hits, broaden your 'conceptual' or 'paradigm' tags instead of "
+                "repeating the same query."
+            )
+        if total_rejected == 0 and self.skipped:
+            return (
+                "Every candidate file was skipped before AST ranking (see 'skipped' for "
+                "missing refs, syntax errors, or download failures). Pass hits with a "
+                "commit 'url'/'ref' or inline 'code', and do not retry identical broken files."
+            )
+        rej_a = self.rejected.get("A", 0)
+        rej_c = self.rejected.get("C", 0)
+        rej_b = self.rejected.get("B", 0)
+        rej_len = self.rejected.get("length", 0)
+        if rej_b > 0 and rej_b >= max(rej_a, rej_c, rej_len):
+            return (
+                "Candidate files parsed, but subtrees were filtered out by Criterion B "
+                "(no matching anchors; see 'rejected'). Forward 'anchors' from "
+                "'prepare_search' or broaden tags with alternative API/concept terms "
+                "rather than repeating the same query."
+            )
+        if rej_len > 0 and rej_len >= max(rej_a, rej_c):
+            return (
+                "Candidate files parsed, but subtrees fell outside the 0.25x-4.0x "
+                "non-blank line ratio of your snippet (see 'rejected'). Pass a complete "
+                "function or class body rather than a tiny fragment, and do not retry "
+                "the exact same query."
+            )
+        return (
+            "Candidate files parsed, but no complete non-stub Python functions or classes "
+            "matched the snippet's construct category (see 'rejected'). Do not retry "
+            "identical queries blindly; adjust tags toward concrete implementations or "
+            "proceed without external references."
+        )
+
 
 @dataclass(frozen=True)
 class QueryRun:
@@ -335,15 +389,22 @@ def unixcoder_rank(query: str, snippets: list[str]) -> list[float]:
     return verify_code_semantics(query, snippets, model=_unixcoder())
 
 
-@functools.cache
 def _unixcoder() -> Any:
+    """Devuelve UniXcoder cacheado sin permitir dos cargas simultaneas."""
+    with _UNIXCODER_LOCK:
+        return _load_unixcoder()
+
+
+@functools.cache
+def _load_unixcoder() -> Any:
     # Import diferido: torch tarda en cargar y los tests no lo necesitan
     import torch
 
     from .embeddings.unixcoder import UniXcoder
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = UniXcoder(UNIXCODER_MODEL).to(device)
+    model_name = os.environ.get("UNIXCODER_MODEL", "").strip() or UNIXCODER_MODEL
+    model = UniXcoder(model_name).to(device)
     model.eval()
     return model
 
@@ -375,6 +436,7 @@ async def rank_candidates(
     source: str,
     files: Sequence[CandidateFile | Mapping[str, Any]] | Mapping[str, Any] | IngestedHits,
     *,
+    language: str = "python",
     anchors: Sequence[str] = (),
     query_text: Mapping[str, str] = {},
     raw_client: RawFetcher | None = None,
@@ -394,6 +456,7 @@ async def rank_candidates(
             "in 'source' before ranking candidates.",
             ERROR_EMPTY_SOURCE,
         )
+    ensure_supported_language(language)
     if looks_like_other_language(source):
         raise SearchError(
             "The snippet appears to be written in a non-Python language, and only "

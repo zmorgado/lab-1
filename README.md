@@ -10,7 +10,7 @@ The project's objective is to break the circular correction dynamic that appears
 
 LAB #1 interrupts that loop by putting external code in front of the agent user: code that differs in implementation but solves a similar problem, retrieved from public repositories instead of generated. The user can paste the snippet under discussion, confirm the tags, and bring the ranked references back into the conversation as concrete comparisons for the scenario at hand — a data structure, an API pattern, a parsing routine, a concurrency model, and so on. The references are evidence from code that already exists, not another model proposal.
 
-Today this is a manual step: the page returns the references and the user decides what to bring back into the agent's context. There is no plugin, MCP server or agent skill in this version.
+Today the web page is manual, and `backend/` also ships a zero-credential MCP server (`uv run snippet-search-mcp`) paired with [`skills/snippet-search/SKILL.md`](skills/snippet-search/SKILL.md) so coding agents can run the AST + UniXcoder engine using their own LLM and GitHub credentials.
 
 ## Quick start
 
@@ -105,14 +105,16 @@ There is no vector store: candidates are embedded on demand and discarded after 
 ## Repository layout
 
 ```
-backend/   FastAPI service and every pipeline stage (uv)
+backend/   FastAPI service, MCP server and every pipeline stage (uv)
 frontend/  React + TypeScript + Vite page (pnpm)
+skills/    agent skill playbook (`snippet-search/SKILL.md`)
 docs/      research notes, diagrams and agent documentation
 ```
 
 ## Documentation
 
-- [`BACKEND.md`](BACKEND.md) — endpoints, pipeline stages, configuration, error codes and backend commands.
+- [`BACKEND.md`](BACKEND.md) — endpoints, MCP server, pipeline stages, configuration, error codes and backend commands.
+- [`skills/snippet-search/SKILL.md`](skills/snippet-search/SKILL.md) — zero-credential agent workflow for the MCP server.
 - [`frontend/FRONTEND.md`](frontend/FRONTEND.md) — the three-step UI, frontend commands and frontend tests.
 - [`docs/research/`](docs/research/) — the design sources: AST subtree sorting, UniXcoder verification and the reference PDFs.
 - [`docs/diagrams/lab-1.architecture.html`](docs/diagrams/lab-1.architecture.html) — the architecture diagram, generated from the JSON beside it.

@@ -222,6 +222,13 @@ class RankResponse(DomainModel):
     private_excluded: int = Field(
         description="Contents found only in private repos: counted, never named"
     )
+    hint: str | None = Field(
+        default=None,
+        description=(
+            "Actionable recovery guidance when no subtrees survived ranking; "
+            "null when results are present"
+        ),
+    )
 
 
 class SearchResponse(DomainModel):
