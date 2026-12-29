@@ -26,8 +26,8 @@ The backend's CORS allows the Vite dev server on port 5173 only, so run
 | `POST /api/search` | 3: the search, run with the confirmed `tags` |
 | `POST /api/search/explain` | 3, once the results are on screen: what each one offers, a suggestion for the snippet and the lines to underline |
 
-A preview spends one LLM call and no GitHub budget, and rebuilding it while the
-user edits spends neither. Explaining the results spends one more LLM call and
+A preview spends one LLM call (if `GEMINI_API_KEY` is configured on the backend) and no GitHub budget, and rebuilding it while the
+user edits spends neither. Without `GEMINI_API_KEY`, preview still works using AST tags only and result explanations are skipped. Explaining the results spends one more LLM call and
 no GitHub budget; nothing is called when the search found nothing. A search spends up to three
 code-search requests out of 10 per minute, shared by everyone, and the first one
 after a backend restart also loads UniXcoder.

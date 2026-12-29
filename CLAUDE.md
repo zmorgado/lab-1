@@ -60,7 +60,7 @@ Backend, from `backend/`. Package manager and task runner is **uv** (`backend/uv
 
 ```
 uv sync
-uv run snippet-search   # the service on 127.0.0.1:8000; needs a GitHub token (BACKEND.md)
+uv run snippet-search   # the service on 127.0.0.1:8000; needs a GitHub token (gh CLI auth works automatically); GEMINI_API_KEY is optional (BACKEND.md)
 uv run pytest
 ```
 

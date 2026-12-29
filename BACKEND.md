@@ -92,6 +92,10 @@ repositories. Fine locally, but not what you would deploy with.
 `GITHUB_API_URL` optionally points the proxy at another instance (GitHub
 Enterprise, or a fake in tests).
 
+`GEMINI_API_KEY` is **not required** to start the service or run searches
+locally. Without it, `/api/search/preview` and `/api/search` fall back to AST
+tags only and `/api/search/explain` is unavailable (see LLM tag service below).
+
 ## Endpoints
 
 | Endpoint | Returns |
@@ -452,7 +456,7 @@ POST /api/tags   {"source": "...", "language": "Python"}   # language optional
 
 Each kind holds at most 6 tags (`MAX_TAGS_PER_KIND`), one query's worth.
 
-**Provider**: Google Gemini (`gemini-3.8-flash`) over plain REST with `httpx`. The
+**Provider**: Google Gemini (`gemini-flash-lite-latest` by default) over plain REST with `httpx`. The
 free tier needs no card, takes a JSON schema for the response. No `thinkingConfig` is sent: `thinkingBudget` is a 400 on the 3.x models. Key at <https://aistudio.google.com/apikey>; limits change, read
 <https://ai.google.dev/gemini-api/docs/rate-limits>. Under the free-tier
 [terms](https://ai.google.dev/gemini-api/terms) Google may use the content sent to
@@ -462,8 +466,8 @@ anything private.
 **Configuration**, read like the GitHub token (environment, then `backend/.env`):
 
 ```
-GEMINI_API_KEY=          # optional
-GEMINI_MODEL=...         # optional, defaults to gemini-3.8-flash
+GEMINI_API_KEY=          # optional — not required to run locally
+GEMINI_MODEL=...         # optional, defaults to gemini-flash-lite-latest
 ```
 
 The key is optional: the LLM is a complement (#1), so without it the service
