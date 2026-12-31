@@ -1,0 +1,3 @@
+export function brokenSort(items: number[: number[] {
+  return items.sort((a, b) => a - b
+}

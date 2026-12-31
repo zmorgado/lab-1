@@ -13,7 +13,7 @@ from conftest import RATE_LIMIT_HEADERS, SEARCH_BODY, SETTINGS
 
 def no_model(query: str, snippets: list[str]) -> list[float]:
     # Ningun test de la app llega a embeber: si pasa, que se note
-    raise AssertionError("the app tests should not reach UniXcoder")
+    raise AssertionError("the app tests should not reach the embedding ranker")
 
 
 @pytest.fixture
@@ -406,7 +406,7 @@ def test_max_results_outside_one_to_fifty_is_a_422(client: TestClient, max_resul
         "/api/search", json={"source": SORT_DICTIONARY, "max_results": max_results}
     )
 
-    # Mas de 50 no se puede mostrar: es lo que llega a UniXcoder
+    # Mas de 50 no se puede mostrar: es lo que llega al ranker semantico
     assert response.status_code == 422
     assert not route.called
 

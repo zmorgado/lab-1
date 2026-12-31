@@ -70,6 +70,11 @@ describe('the frontend error taxonomy', () => {
   it('reads the stable code off an ApiError', () => {
     expect(errorCopy(new ApiError('rate_limited', 403))).toBe(copyForCode('rate_limited'))
   })
+
+  it('names both supported languages for unsupported_language', () => {
+    expect(copyForCode('unsupported_language')).toMatch(/python/i)
+    expect(copyForCode('unsupported_language')).toMatch(/typescript/i)
+  })
 })
 
 describe('how a failure is printed', () => {

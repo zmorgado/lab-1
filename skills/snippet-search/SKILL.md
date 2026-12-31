@@ -1,11 +1,11 @@
 ---
 name: snippet-search
-description: Find functionally similar public Python code on GitHub via the zero-credential lab-1 MCP server (`prepare_search` and `rank_candidates`), using your own LLM and GitHub credentials.
+description: Find functionally similar public Python or TypeScript code on GitHub via the zero-credential lab-1 MCP server (`prepare_search` and `rank_candidates`), using your own LLM and GitHub credentials.
 ---
 
 # Snippet Search (`lab-1`)
 
-Break self-referential debugging and refactoring loops by comparing a concrete Python **Snippet** against functionally equivalent public **Candidate Subtrees** isolated with tree-sitter and ranked by UniXcoder cosine similarity.
+Break self-referential debugging and refactoring loops by comparing a concrete Python or TypeScript **Snippet** against functionally equivalent public **Candidate Subtrees** isolated with tree-sitter and ranked by `nomic-ai/CodeRankEmbed` cosine similarity.
 
 The `lab-1` MCP server holds **zero credentials** (no `GITHUB_TOKEN`, no `GEMINI_API_KEY`). You supply the semantic reasoning (your own LLM) and the GitHub search calls (your own `gh` CLI or GitHub MCP).
 
@@ -13,21 +13,21 @@ The `lab-1` MCP server holds **zero credentials** (no `GITHUB_TOKEN`, no `GEMINI
 
 Use this skill selectively at these three high-value moments:
 
-1. **Debugging circuit-breaker (Loop 4):** after **>= 2 failed fix attempts** or oscillating tests on the same Python function or class.
-2. **Refactor planning (Loop 2):** before editing an **existing non-trivial Python function or class**.
-3. **Pre-handoff hardening (Loop 5):** after tests pass on complex, reusable Python logic (parsers, retries, concurrency, caching, AST or data transforms) to spot edge cases missed by self-authored tests.
+1. **Debugging circuit-breaker (Loop 4):** after **>= 2 failed fix attempts** or oscillating tests on the same Python or TypeScript function or class.
+2. **Refactor planning (Loop 2):** before editing an **existing non-trivial Python or TypeScript function or class**.
+3. **Pre-handoff hardening (Loop 5):** after tests pass on complex, reusable Python or TypeScript logic (parsers, retries, concurrency, caching, AST or data transforms) to spot edge cases missed by self-authored tests.
 
 ## When NOT to Invoke
 
-- **Greenfield prompts** with no concrete Python snippet body yet (use documentation or web search instead).
+- **Greenfield prompts** with no concrete Python or TypeScript snippet body yet (use documentation or web search instead).
 - **Automatic hooks on every micro-edit** (burns GitHub's 10 req/min `search/code` quota on half-written code).
 - **Trivial CRUD or app-specific glue code** where public repositories rarely offer better structural alternatives.
-- **Non-Python code** (only Python snippets are supported right now).
+- **Unsupported languages** (only `python` and `typescript` are supported; JavaScript and other languages are rejected).
 
 ## 5-Step Zero-Credential Workflow
 
 1. **Extract Seed Tags (`prepare_search`)**
-   Call `prepare_search(source="<python snippet>")`.
+   Call `prepare_search(source="<snippet>", language="python" | "typescript")`.
    You receive deterministic **Seed Tags** in `tiers` (`apis`, `structures`, `domain`), the initial **Tag Pool** (`pool`), **Query Plan** (`queries`), and AST `anchors`.
    If `tiers` has no distinctive terms, `prepare_search` returns `[nothing_to_search]`—proceed straight to step 2 with your own `llm_tags`.
 
@@ -43,7 +43,7 @@ Use this skill selectively at these three high-value moments:
    - Drop project-internal or company-private imports; keep stdlib and well-known public packages.
    - Never invent APIs.
 
-   Call `prepare_search(source="<python snippet>", llm_tags=[{"tag": "...", "kind": "..."}, ...])` and keep the returned `queries` and `anchors`.
+   Call `prepare_search(source="<snippet>", language="python" | "typescript", llm_tags=[{"tag": "...", "kind": "..."}, ...])` and keep the returned `queries` and `anchors`.
 
 3. **Search GitHub Strictly in Series**
    GitHub's `search/code` quota is **10 requests/minute** per token. Run **one query at a time** (never in parallel), at most 3 queries per search, using your own credentials:
@@ -63,7 +63,8 @@ Use this skill selectively at these three high-value moments:
    Call:
    ```json
    {
-     "source": "<python snippet>",
+     "source": "<snippet>",
+     "language": "python | typescript",
      "hits": {"syntactic": ..., "conceptual": ..., "paradigm": ...},
      "anchors": ["<from prepare_search>"],
      "query_text": {"syntactic": "<q>", "...": "..."},
@@ -101,4 +102,4 @@ Or run over Streamable HTTP (serves `/mcp`, honoring `HOST` and `PORT`):
 uv --directory /path/to/lab-1/backend run snippet-search-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-Pass `--no-warmup` (or `MCP_WARMUP=0`) to skip preloading UniXcoder at startup. Set `UNIXCODER_MODEL` to load model weights from a local directory instead of downloading `microsoft/unixcoder-base`.
+Pass `--no-warmup` (or `MCP_WARMUP=0`) to skip preloading the semantic code ranker at startup. Set `EMBEDDING_MODEL` to load an alternative Hugging Face model or local directory instead of `nomic-ai/CodeRankEmbed` (optionally tune `EMBEDDING_MAX_TOKENS`, `EMBEDDING_QUERY_PREFIX`, and `EMBEDDING_TRUST_REMOTE_CODE`).

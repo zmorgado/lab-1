@@ -1,0 +1,25 @@
+import { useMemo } from "react";
+
+interface RankListProps {
+  items: string[];
+  query: string;
+}
+
+/** Filter and render ranked items as a list. */
+export function RankList({ items, query }: RankListProps) {
+  const filtered = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) {
+      return items;
+    }
+    return items.filter((item) => item.toLowerCase().includes(normalized));
+  }, [items, query]);
+
+  return (
+    <ul className="rank-list">
+      {filtered.map((item) => (
+        <li key={item}>{item}</li>
+      ))}
+    </ul>
+  );
+}

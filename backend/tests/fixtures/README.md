@@ -1,8 +1,9 @@
 # Test fixtures
 
-Real source files, copied byte for byte, so the AST tests (#20) run against code
-as it exists on GitHub rather than against invented trees. The `.txt` suffix
-keeps them from being imported, collected or linted as part of the backend.
+Source files used by the AST tests (#20, #63). The `.txt` suffix keeps them
+from being imported, collected or linted as part of the backend.
+
+## Python fixtures (real upstream files, copied byte for byte)
 
 | File | Source | License |
 | --- | --- | --- |
@@ -20,3 +21,15 @@ Each one covers a case the tests need:
   `raise NotImplementedError`.
 - **cookiecutter**: a Jinja-templated `.py` file. GitHub indexes it as Python, but
   it does not parse as Python.
+
+## TypeScript / TSX fixtures (#63)
+
+Synthetic representative TypeScript/TSX fixtures authored offline for this
+repository's test suite:
+
+| File | Coverage |
+| --- | --- |
+| `ts_binary_search.ts.txt` | Exported functions and arrow functions, JSDoc comments, recursion, `async`/`await`, and generators |
+| `ts_classes.ts.txt` | Decorated class, concrete methods, multiline arrow class field, nested helper (Criterion A), empty/comment-only/`throw new Error`/abstract stubs (Criterion C), and a long method (length pruning) |
+| `ts_component.tsx.txt` | React `.tsx` component with JSX syntax (`.tsx` parser dispatch) |
+| `ts_broken.ts.txt` | Invalid TypeScript syntax (`UnparseableSource`) |

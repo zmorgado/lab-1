@@ -1,4 +1,4 @@
-"""Benchmark manual de 50 candidatos reales con UniXcoder en CPU (#50).
+"""Benchmark manual de 50 candidatos reales con el ranker semantico en CPU (#50, #63).
 
 Uso:
     uv run python scripts/benchmark_50.py
@@ -23,11 +23,13 @@ SRC = BACKEND_ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from snippet_search.embeddings.encoder_only_VE import (  # noqa: E402
-    MAX_TOKENS,
+from snippet_search.embeddings.ranker import (  # noqa: E402
+    CodeRankerModel,
+    _extract_hidden_states,
+    _pool,
+    load_ranker,
     verify_code_semantics,
 )
-from snippet_search.embeddings.unixcoder import UniXcoder  # noqa: E402
 
 FIXTURES_DIR = BACKEND_ROOT / "tests" / "fixtures"
 CANDIDATE_COUNT = 50
@@ -71,25 +73,46 @@ def _peak_rss_mb() -> float:
     return ru_maxrss / 1024
 
 
-def _padded_batch_scores(query: str, snippets: list[str], model: UniXcoder) -> list[float]:
-    """Baseline previo al fix de #50: un solo batch con padding a 1023 tokens."""
+def _padded_batch_scores(query: str, snippets: list[str], ranker: CodeRankerModel) -> list[float]:
+    """Baseline previo al fix de #50: un solo batch con padding a `max_tokens`."""
+    query_text = f"{ranker.query_prefix}{query}" if ranker.query_prefix else query
     with torch.no_grad():
-        query_tokens = model.tokenize(
-            [query], max_length=MAX_TOKENS, mode="<encoder-only>", padding=True
+        q_enc = ranker.tokenizer(
+            [query_text],
+            padding="max_length",
+            truncation=True,
+            max_length=ranker.max_tokens,
+            return_tensors="pt",
         )
-        code_tokens = model.tokenize(
-            snippets, max_length=MAX_TOKENS, mode="<encoder-only>", padding=True
+        c_enc = ranker.tokenizer(
+            snippets,
+            padding="max_length",
+            truncation=True,
+            max_length=ranker.max_tokens,
+            return_tensors="pt",
         )
-        _, query_emb = model(torch.tensor(query_tokens, dtype=torch.long))
-        _, code_embs = model(torch.tensor(code_tokens, dtype=torch.long))
-        norm_query = torch.nn.functional.normalize(query_emb, p=2, dim=1)
-        norm_code = torch.nn.functional.normalize(code_embs, p=2, dim=1)
+        q_mask = q_enc.get("attention_mask", torch.ones_like(q_enc["input_ids"]))
+        c_mask = c_enc.get("attention_mask", torch.ones_like(c_enc["input_ids"]))
+        q_emb = _pool(
+            _extract_hidden_states(ranker.model(**{k: v.to(ranker.device) for k, v in q_enc.items()})),
+            q_mask.to(ranker.device),
+            ranker.pooling,
+            torch,
+        )
+        c_embs = _pool(
+            _extract_hidden_states(ranker.model(**{k: v.to(ranker.device) for k, v in c_enc.items()})),
+            c_mask.to(ranker.device),
+            ranker.pooling,
+            torch,
+        )
+        norm_query = torch.nn.functional.normalize(q_emb, p=2, dim=1)
+        norm_code = torch.nn.functional.normalize(c_embs, p=2, dim=1)
         scores = torch.mm(norm_query, norm_code.T).squeeze(0).tolist()
     return scores if isinstance(scores, list) else [scores]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark UniXcoder on 50 real candidates")
+    parser = argparse.ArgumentParser(description="Benchmark semantic code ranker on 50 real candidates")
     parser.add_argument(
         "--check-parity",
         action="store_true",
@@ -99,11 +122,9 @@ def main() -> int:
 
     candidates = _load_candidates(CANDIDATE_COUNT)
     process = psutil.Process(os.getpid())
-    model_name = os.environ.get("UNIXCODER_MODEL", "").strip() or "microsoft/unixcoder-base"
 
     rss_before_model = process.memory_info().rss / (1024 * 1024)
-    model = UniXcoder(model_name).to(torch.device("cpu"))
-    model.eval()
+    model = load_ranker()
     rss_after_model = process.memory_info().rss / (1024 * 1024)
 
     start = time.perf_counter()
@@ -114,6 +135,7 @@ def main() -> int:
     peak_mib = _peak_rss_mb()
     peak_gb = (peak_mib * 1024 * 1024) / (1000**3)
 
+    print(f"Model            : {model.model_name} (pooling={model.pooling}, max_tokens={model.max_tokens})")
     print(f"Candidates       : {len(candidates)}")
     print(f"Wall time (CPU)  : {elapsed:.2f} s")
     print(f"RSS before model : {rss_before_model:.1f} MiB")

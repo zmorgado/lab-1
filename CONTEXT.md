@@ -1,6 +1,6 @@
 # Snippet Search
 
-Domain glossary for `lab-1`: finding functionally similar public Python code on GitHub from a pasted snippet.
+Domain glossary for `lab-1`: finding functionally similar public Python and TypeScript code on GitHub from a pasted snippet.
 
 ## Language
 
@@ -29,7 +29,7 @@ A public GitHub source file deduplicated by content `sha`, carrying its public l
 _Avoid_: Search item, raw hit
 
 **Candidate Subtree**:
-A complete top-level function or method isolated from a public GitHub file that matches the snippet's construct category, at least one anchor, and length bounds.
+A complete top-level function, arrow function, method, or class isolated from a public GitHub Python or TypeScript/TSX file that matches the snippet's construct category, at least one anchor, and length bounds.
 _Avoid_: Code chunk, search hit
 
 **Result Explanation**:

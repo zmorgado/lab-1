@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import os
 import textwrap
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -57,7 +56,7 @@ MAX_TAG_LENGTH: Final = 100
 
 # Archivos de search/code que se bajan y parsean: cada uno es un request a contents
 MAX_CANDIDATE_FILES: Final = 20
-# Techo K de subarboles que llegan a UniXcoder (#18, unixcoder-verificacion.md)
+# Techo K de subarboles que llegan al ranker semantico (#18, #50, #63)
 MAX_EMBEDDED_SUBTREES: Final = 50
 # Default mas chico para MCP: protege la ventana de contexto del agente cliente
 MCP_DEFAULT_MAX_RESULTS: Final = 5
@@ -65,8 +64,7 @@ MCP_DEFAULT_MAX_RESULTS: Final = 5
 # Los tipos que puede traer un tag confirmado: los del LLM y el de los tiers
 TAG_KINDS: Final[tuple[str, ...]] = (*KINDS, QUERY_TIERS)
 
-UNIXCODER_MODEL: Final = "microsoft/unixcoder-base"
-_UNIXCODER_LOCK = threading.Lock()
+_RANKER_LOCK = threading.Lock()
 
 # Puntua el snippet contra cada candidato: un coseno por candidato, en orden
 Ranker = Callable[[str, list[str]], list[float]]
@@ -211,7 +209,7 @@ class IngestedHits:
 
 @dataclass(frozen=True)
 class RankOutcome:
-    """Salida de las etapas 4 y 5 (AST + UniXcoder), compartida por Web y MCP."""
+    """Salida de las etapas 4 y 5 (AST + embeddings), compartida por Web y MCP."""
 
     snippet: SnippetShape
     results: tuple[Result, ...] = ()
@@ -258,13 +256,14 @@ class RankOutcome:
         if rej_len > 0 and rej_len >= max(rej_a, rej_c):
             return (
                 "Candidate files parsed, but subtrees fell outside the 0.25x-4.0x "
-                "non-blank line ratio of your snippet (see 'rejected'). Pass a complete "
-                "function or class body rather than a tiny fragment, and do not retry "
+                "non-blank line ratio or exceeded the 80-line hard cap "
+                "(MAX_SUBTREE_LINES; see 'rejected'). Pass a complete "
+                "function or class body within that size range, and do not retry "
                 "the exact same query."
             )
         return (
-            "Candidate files parsed, but no complete non-stub Python functions or classes "
-            "matched the snippet's construct category (see 'rejected'). Do not retry "
+            "Candidate files parsed, but no complete non-stub Python or TypeScript functions "
+            "or classes matched the snippet's construct category (see 'rejected'). Do not retry "
             "identical queries blindly; adjust tags toward concrete implementations or "
             "proceed without external references."
         )
@@ -347,7 +346,7 @@ def prepare_search(
         return _confirmed_plan(source, language, tags)
 
     normalized = ensure_supported_language(language)
-    tiers = extract_python_tags(source)
+    tiers = extract_seed_tags(source, normalized)
     tag_set = _coerce_llm_tags(llm_tags, tiers, normalized)
     return _plan_from_tiers(tiers, normalized, llm_tags=tag_set)
 
@@ -370,7 +369,7 @@ async def preview(
     normalized = ensure_supported_language(language)
 
     # TAGS: PART 1 (deterministic AST seed extraction, regex as fallback)
-    tiers = extract_python_tags(source)
+    tiers = extract_seed_tags(source, normalized)
 
     # TAGS: PART 2 (LLM semantic expansion; language=None para que el modelo infiera el real)
     llm_tags, llm_error = await _llm_tags(llm, source, None, tiers)
@@ -378,35 +377,29 @@ async def preview(
 
 
 def warmup_ranker() -> None:
-    """Precarga UniXcoder en memoria (util al arrancar el servidor MCP)."""
-    _unixcoder()
+    """Precarga el ranker semantico en memoria (util al arrancar el servidor MCP)."""
+    _ranker()
 
 
-def unixcoder_rank(query: str, snippets: list[str]) -> list[float]:
-    """El Ranker real: UniXcoder cargado una sola vez por proceso."""
-    from .embeddings.encoder_only_VE import verify_code_semantics
+def semantic_rank(query: str, snippets: list[str]) -> list[float]:
+    """El Ranker real: encoder cacheado una sola vez por proceso."""
+    from .embeddings.ranker import verify_code_semantics
 
-    return verify_code_semantics(query, snippets, model=_unixcoder())
+    return verify_code_semantics(query, snippets, model=_ranker())
 
 
-def _unixcoder() -> Any:
-    """Devuelve UniXcoder cacheado sin permitir dos cargas simultaneas."""
-    with _UNIXCODER_LOCK:
-        return _load_unixcoder()
+def _ranker() -> Any:
+    """Devuelve el ranker cacheado sin permitir dos cargas simultaneas."""
+    with _RANKER_LOCK:
+        return _load_ranker()
 
 
 @functools.cache
-def _load_unixcoder() -> Any:
+def _load_ranker() -> Any:
     # Import diferido: torch tarda en cargar y los tests no lo necesitan
-    import torch
+    from .embeddings.ranker import load_ranker
 
-    from .embeddings.unixcoder import UniXcoder
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_name = os.environ.get("UNIXCODER_MODEL", "").strip() or UNIXCODER_MODEL
-    model = UniXcoder(model_name).to(device)
-    model.eval()
-    return model
+    return load_ranker()
 
 
 def ingest_hits(hits: Any, *, limit: int = MAX_CANDIDATE_FILES) -> IngestedHits:
@@ -440,28 +433,28 @@ async def rank_candidates(
     anchors: Sequence[str] = (),
     query_text: Mapping[str, str] = {},
     raw_client: RawFetcher | None = None,
-    rank: Ranker = unixcoder_rank,
+    rank: Ranker = semantic_rank,
     max_results: int = DEFAULT_MAX_RESULTS,
 ) -> RankOutcome:
-    """Etapas 4 y 5 (AST + UniXcoder) sin depender de GitHubClient ni de tokens.
+    """Etapas 4 y 5 (AST + embeddings) sin depender de GitHubClient ni de tokens.
 
     Acepta `CandidateFile`, `IngestedHits` o resultados crudos de GitHub (`search/code`,
     `gh search code --json` o MCP). Descarga los candidatos faltantes en serie desde
     raw.githubusercontent.com cuando traen `ref`, aisla subarboles con tree-sitter
-    y los rankea con UniXcoder en un thread aparte.
+    y los rankea con embeddings en un thread aparte.
     """
     if not source.strip():
         raise SearchError(
-            "The target snippet is empty. Provide non-empty Python source code "
-            "in 'source' before ranking candidates.",
+            "The target snippet is empty. Provide non-empty Python or TypeScript "
+            "source code in 'source' before ranking candidates.",
             ERROR_EMPTY_SOURCE,
         )
-    ensure_supported_language(language)
-    if looks_like_other_language(source):
+    normalized = ensure_supported_language(language)
+    if looks_like_other_language(source, normalized):
+        label = _language_label(normalized)
         raise SearchError(
-            "The snippet appears to be written in a non-Python language, and only "
-            "Python snippets are supported. Provide Python source code to extract "
-            "tags and rank candidates.",
+            f"The snippet does not appear to be written in {label}. "
+            "Only Python ('python') and TypeScript ('typescript') snippets are supported.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
     if (
@@ -476,9 +469,11 @@ async def rank_candidates(
         candidate_files = ingested.files
         private_excluded = ingested.private_excluded
 
-    snippet = analyze_snippet(source)
+    snippet = analyze_snippet(source, language=normalized)
     fetched = await _resolve_candidates(candidate_files, raw_client)
-    found, skipped, rejected = _isolate_files(fetched, snippet, tuple(anchors))
+    found, skipped, rejected = _isolate_files(
+        fetched, snippet, tuple(anchors), language=normalized
+    )
 
     # Sobre el techo pasan primero los de archivos que encontraron mas queries,
     # despues los que matchearon mas anclas; a igualdad, el orden recibido
@@ -503,7 +498,7 @@ async def search(
     language: str,
     *,
     llm: TagExtractor | None = None,
-    rank: Ranker = unixcoder_rank,
+    rank: Ranker = semantic_rank,
     max_results: int = DEFAULT_MAX_RESULTS,
     tags: Sequence[SelectedTag] | None = None,
 ) -> SearchOutcome:
@@ -513,7 +508,8 @@ async def search(
     Con `tags`, los que el usuario confirmo en el preview, la busqueda corre
     sobre esos y no vuelve a llamar al LLM (#38).
     """
-    plan = await preview(source, language, llm=llm, tags=tags)
+    normalized = ensure_supported_language(language)
+    plan = await preview(source, normalized, llm=llm, tags=tags)
     tiers, queries, anchors = plan.tiers, plan.search_queries, plan.anchors
 
     runs, rate_limit = await _run_queries(github, list(queries))
@@ -543,6 +539,7 @@ async def search(
     ranked = await rank_candidates(
         source,
         candidate_files,
+        language=normalized,
         anchors=anchors,
         query_text={run.kind: run.query.q for run in runs},
         rank=rank,
@@ -569,6 +566,8 @@ def _isolate_files(
     fetched: list[tuple[MergedFile, str | None, str | None]],
     snippet: SnippetShape,
     anchors: tuple[str, ...],
+    *,
+    language: str = "python",
 ) -> tuple[list[tuple[MergedFile, Subtree]], list[Skipped], dict[str, int]]:
     """Corre el AST sobre cada archivo. Uno que no se trajo o no parsea se
     saltea con su motivo, sin cortar la corrida."""
@@ -578,8 +577,9 @@ def _isolate_files(
 
     for file, code, reason in fetched:
         if code is not None:
+            path = file.locations[0].path if file.locations else None
             try:
-                isolation = isolate(code, snippet, anchors)
+                isolation = isolate(code, snippet, anchors, language=language, path=path)
             except UnparseableSource as error:
                 reason = str(error)
             else:
@@ -642,28 +642,33 @@ async def _rank(
     )
 
 
+def _language_label(normalized: str) -> str:
+    return "TypeScript" if normalized == "typescript" else "Python"
+
+
 def ensure_supported_language(language: str) -> str:
-    """Normaliza el lenguaje declarado o inferido, o falla si no es Python."""
+    """Normaliza el lenguaje declarado o inferido, o falla si no es soportado."""
     normalized = language.strip().lower()
     if normalized not in SUPPORTED_LANGUAGES:
         raise SearchError(
-            f"Unsupported language {language!r}: only Python snippets ('python') are supported. "
-            "Provide Python source code with language='python'.",
+            f"Unsupported language {language!r}: only Python ('python') and TypeScript "
+            "('typescript') snippets are supported. Provide Python or TypeScript source code.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
     return normalized
 
 
-def extract_python_tags(source: str) -> Tiers:
-    """Saca los Seed Tags de Python o falla con `unsupported_language` si es otro lenguaje."""
-    if looks_like_other_language(source):
+def extract_seed_tags(source: str, language: str = "python") -> Tiers:
+    """Saca los Seed Tags del lenguaje pedido o falla con `unsupported_language`."""
+    normalized = ensure_supported_language(language)
+    if looks_like_other_language(source, normalized):
+        label = _language_label(normalized)
         raise SearchError(
-            "The snippet appears to be written in a non-Python language, and only "
-            "Python snippets are supported. Provide Python source code to extract "
-            "tags and rank candidates.",
+            f"The snippet does not appear to be written in {label}. "
+            "Only Python ('python') and TypeScript ('typescript') snippets are supported.",
             ERROR_UNSUPPORTED_LANGUAGE,
         )
-    return extract_tags(source)
+    return extract_tags(source, normalized)
 
 
 def _searchable(
@@ -678,7 +683,7 @@ def _searchable(
             else "The snippet has no distinctive terms to build a search query. "
             "Expand semantic tags from the snippet's intent and retry with "
             "'llm_tags' (kinds: 'syntactic', 'conceptual', 'paradigm'), or ask "
-            "the user for a fuller Python function or class."
+            "the user for a fuller Python or TypeScript function or class."
         )
         raise SearchError(message, ERROR_NOTHING_TO_SEARCH)
     return tuple(queries)
@@ -764,7 +769,7 @@ def _confirmed_plan(source: str, language: str, tags: Sequence[SelectedTag]) -> 
             ERROR_INVALID_TAG,
         )
     queries = _queries_per_kind(selected, TAG_KINDS, normalized)
-    tiers = extract_python_tags(source)
+    tiers = extract_seed_tags(source, normalized)
     anchors = _anchors(tiers, [tag.text for tag in selected])
     return QueryPlan(tiers, selected, _searchable(queries, confirmed=True), anchors)
 

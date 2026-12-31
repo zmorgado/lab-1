@@ -55,7 +55,7 @@ Give every tag a kind. The kind decides which search query the tag feeds:
   `cdist` or `cosine_similarity`).
 
 Also return `language`: the source language in GitHub's spelling (`Python`,
-`JavaScript`, `Jupyter Notebook`, `C++`). Infer it from the code if it was not
+`TypeScript`, `JavaScript`, `Jupyter Notebook`, `C++`). Infer it from the code if it was not
 given.
 
 Rules:

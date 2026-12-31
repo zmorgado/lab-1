@@ -7,7 +7,7 @@ see the stack decision on #3 for why it is Python rather than Node/TS:
 - query building and execution, moved out of the frontend (#19)
 - grep tag extraction (#4) and the LLM tag service (#7)
 - the AST stage: parse, isolate subtrees, prune (#20)
-- the embedding stage: UniXcoder + cosine ranking (#21, after the #18 spike)
+- the embedding stage: `nomic-ai/CodeRankEmbed` + cosine ranking (#21, #63)
 - the result mapper the frontend renders (#8) and error codes (#9)
 - the model's explanation of each result (#43)
 
@@ -183,49 +183,58 @@ copy also names a missing `GITHUB_TOKEN` as a possible cause, since a service
 without one dies at startup and never reaches the browser. Neither is ever
 confused with a search that legitimately found nothing, which is not an error.
 
-## Embedding stage (#21)
+## Embedding stage (#21, #63)
 
-UniXcoder embeds the snippet and the candidates, and cosine similarity scores
-them. It lives in `snippet_search/embeddings/`:
+The semantic code ranker embeds the snippet and the surviving candidate subtrees
+and scores them by cosine similarity. It lives in `snippet_search/embeddings/`:
 
 | File | What it holds |
 | --- | --- |
-| `embeddings/unixcoder.py` | Microsoft's `UniXcoder` model class, vendored with its MIT header |
-| `embeddings/encoder_only_VE.py` | `verify_code_semantics(query, code_snippets, model=None)`: one cosine score per candidate |
+| `embeddings/ranker.py` | `CodeRankerModel`, `load_ranker(...)`, `profile_for(...)`, and `verify_code_semantics(query, code_snippets, model=None)`: model-agnostic embedding & cosine scoring |
 
-`/api/search` calls it through `pipeline.unixcoder_rank`, which loads the model
-once per process, on the first search that has something to rank. That first
-call downloads `microsoft/unixcoder-base` from Hugging Face (about 500 MB).
-Set `UNIXCODER_MODEL` to load the weights from a local directory instead.
+`/api/search` calls it through `pipeline.semantic_rank`, which loads the model
+once per process, on the first search that has something to rank. By default it
+loads `nomic-ai/CodeRankEmbed` natively via `transformers>=5.0.0`
+(`NomicBertModel`, `trust_remote_code=False`, CLS pooling, L2 normalization).
+
+| Env var | Default | Purpose |
+| --- | --- | --- |
+| `EMBEDDING_MODEL` | `nomic-ai/CodeRankEmbed` | Hugging Face model ID or local directory (e.g., `codesage/codesage-small-v2` for comparison) |
+| `EMBEDDING_MAX_TOKENS` | `1024` | Per-input token cap (`MAX_TOKENS`); see `docs/research/ranker-verificacion.md` and #66 for long-script evaluation |
+| `EMBEDDING_QUERY_PREFIX` | `""` | Optional prefix prepended only to the query snippet (candidates stay unprefixed) |
+| `EMBEDDING_TRUST_REMOTE_CODE` | profile default (`false` for Nomic, `true` for CodeSage) | Override `trust_remote_code` when testing alternative HF encoders |
+
 `torch`, `transformers` and `psutil` are in the dependency list for this stage.
+To keep CPU memory bounded (#50), `verify_code_semantics` encodes the query once
+and encodes each candidate one at a time without padding to `max_tokens`. Inputs
+that reach `max_tokens` emit a `WARNING` log so silent truncation is visible.
 
-To keep CPU memory bounded (#50), `verify_code_semantics` encodes the query
-once and encodes each candidate one at a time without padding to `max_length`.
-Measured on 2026-12-29 on Apple Silicon (CPU only) across 50 real functions from
-`tests/fixtures/` via `scripts/benchmark_50.py`:
+Measured on Apple M5 CPU (`torch 2.14.0`, `transformers 5.17.0`,
+`nomic-ai/CodeRankEmbed`, `MAX_TOKENS=1024`, serial unpadded encoding; full
+results in `docs/research/ranker-verificacion.md`): $K=50$ real Python functions
+from `tests/fixtures/` ran in `1.10 s` with Peak RSS `854.7 MiB` (`0.0%`
+truncation), and the $K=50$ TypeScript/TSX stress set (including synthetic
+80–180-line functions) ran in `3.93 s` with Peak RSS `941.9 MiB`. See #66 for
+follow-up testing on scripts exceeding 1,024 tokens.
 
-| Mode | Wall time | Peak RSS | Max score diff | Same rank order |
-| --- | --- | --- | --- | --- |
-| Serial, no padding (#50) | 3.28 s (2.57 s in parity run) | 757.5 MiB (0.794 GB) | 4.47e-07 | Yes |
-| Legacy batch of 50, padded to 1023 | 13.23 s | 3.4–5.9 GB (prior #50 baseline) | baseline | baseline |
-
-Run the benchmark and parity check by hand:
+Run the 50-candidate benchmark and parity check by hand:
 
 ```
 uv run python scripts/benchmark_50.py
 uv run python scripts/benchmark_50.py --check-parity
 ```
 
-To see a score by hand, compare two files:
+To see a score by hand, compare two `.py`, `.ts`, or `.tsx` files:
 
 ```
 uv run python scripts/tester.py scripts/word_freq_A.py scripts/word_freq_B.py
 ```
 
-It prints the similarity and a time/memory report. The runner and its inputs
-(`word_freq_A.py`, `word_freq_B.py`, `testing_snippets.txt`) live in `scripts/`,
-outside the suite, so `uv run pytest` never loads the model. If it can't import
-`snippet_search`, clear the `hidden` flag as above.
+It prints the active model, token cap, similarity score and a time/memory report.
+The runner and its inputs (`word_freq_A.py`, `word_freq_B.py`,
+`testing_snippets.txt`) live in `scripts/`, outside the suite, so `uv run pytest`
+never loads the model. If it can't import `snippet_search`, clear the `hidden`
+flag as above.
 
 ## The search pipeline (#4)
 
@@ -240,10 +249,10 @@ wait for the model and a model failure never fails the search.
 
 | Module | Stage |
 | --- | --- |
-| `ast_grep_tags.py` | 1: `extract_tags(snippet)` → `Tiers`, the candidates in three tiers. Python only |
+| `ast_grep_tags.py` | 1: `extract_tags(snippet, language="python")` → `Tiers`, the candidates in three tiers. Python and TypeScript/TSX |
 | `tag_selection.py` | 2: `select(tiers, llm_tags, language)` → the pool the user edits, weighted, with the default selection (#22) |
 | `query.py` | 3: `build_query(tags, language)` → `SearchQuery` or `NothingToSearch` |
-| `ast_subtrees.py` | 4: `analyze_snippet(snippet)` → `SnippetShape`; `isolate(file, shape, anchors)` → `Isolation` |
+| `ast_subtrees.py` | 4: `analyze_snippet(snippet, language="python")` → `SnippetShape`; `isolate(file, shape, anchors, language="python", *, path=None)` → `Isolation` |
 | `results.py` | After 5: `merge_files(bodies, limit)` → files by `sha`, no private repos; `to_results(candidates, query_text, max_results)` → `Result`s |
 | `pipeline.py` | `preview(source, language, llm=)` → `QueryPlan`, stages 1–2 alone; `search(github, source, language, llm=, rank=, max_results=, tags=)`: the whole run, below |
 | `models.py` | the Pydantic request and response models, typed in `/openapi.json` and shared across adapters |
@@ -263,7 +272,7 @@ empty tags and takes `"` out of a term, so no tag can unbalance `q` (#35);
 
 The run: AST tiers → LLM list (#7, #22) → one `search/code` query per kind of
 tag (#19) → files merged → each file through `/repos/{repo}/contents/{path}` at
-the commit the search returned → AST → UniXcoder over at most
+the commit the search returned → AST → semantic code ranker over at most
 `MAX_EMBEDDED_SUBTREES` (50, #18's ceiling) → ranked results (#8).
 
 - **Queries.** The LLM gets the AST tiers and returns tags of three kinds:
@@ -285,7 +294,7 @@ the commit the search returned → AST → UniXcoder over at most
   one query. The same count orders subtrees for the embedding budget.
 - **Results (#8).** `results.to_results` sorts by cosine, breaks ties by repo,
   path and line, numbers the ranks from 1 and cuts at `max_results`. That's a
-  request field from 1 to 50 (no more than reach UniXcoder), 10 by default. Each
+  request field from 1 to 50 (no more than reach the embedding stage), 10 by default. Each
   result lists every public repo with its content and the queries that found its
   file. Nothing surviving gives an explicit `[]`.
 
@@ -401,15 +410,16 @@ Both routes take the user's selection in an optional `tags` field, one
 searched as a word instead of acting as a GitHub operator. Without `tags`, the
 search runs the LLM itself as before, so plain curl usage keeps working.
 
-## AST stage (#20)
+## AST stage (#20, #63)
 
-`ast_subtrees.py` parses with tree-sitter (`tree-sitter-python`) and cuts each
-candidate file down to the subtrees worth embedding.
+`ast_subtrees.py` parses with tree-sitter (`tree-sitter-python` and
+`tree-sitter-typescript`, dispatching `.tsx` files to the TSX grammar by `path`)
+and cuts each candidate file down to the subtrees worth embedding.
 
-**The snippet** is dedented and parsed. Its first top-level `def` or `class`
-sets the category, `function` or `class`. Loose statements fall back to
-`function` with `fallback: true`, since that code would live inside some
-function in a candidate.
+**The snippet** is dedented and parsed. Its first top-level definition sets the
+category, `function` or `class` (functions, arrow/function expressions, classes,
+and pasted standalone methods). Loose statements fall back to `function` with
+`fallback: true`, since that code would live inside some function in a candidate.
 
 **Each candidate file** goes through the criteria of
 `docs/research/multiple-snippet-sorting-solution.md`, cheapest first. Each one
@@ -417,40 +427,40 @@ counts what it drops in `rejected`:
 
 | Criterion | Keeps |
 | --- | --- |
-| A | Top-level functions and methods of top-level classes (or top-level classes, for a class snippet). Nested definitions are dropped |
-| C | Subtrees with a name, parameters and a body that does something. Stubs whose body is only a docstring, `pass`, `...` or `raise NotImplementedError` are dropped |
+| A | Python: top-level `def`, methods of top-level classes, or top-level `class`. TypeScript/TSX: top-level `function_declaration` / `generator_function_declaration`, `const`/`let`/`var` arrow or function expressions (including `export` wrappers), methods and arrow class fields of top-level classes, or top-level classes. Nested definitions are dropped |
+| C | Subtrees with a name, parameters and a body that does something. Python stubs (docstring-only, `pass`, `...`, `raise NotImplementedError`) and TypeScript stubs (`{}`, comment-only, `throw new Error(...)`, abstract signatures) are dropped |
 | B | Subtrees containing at least one anchor |
-| length | Between `MIN_LENGTH_RATIO` (0.25) and `MAX_LENGTH_RATIO` (4.0) times the snippet's non-blank lines |
+| length | Between `MIN_LENGTH_RATIO` (0.25) and `MAX_LENGTH_RATIO` (4.0) times the snippet's non-blank lines, capped at `MAX_SUBTREE_LINES` (80) non-blank lines to align with `CodeRankEmbed`'s 1,024-token window (`docs/research/ranker-verificacion.md`; proportional-interval study in #66) |
 
 **Anchors** are the grep `apis` and `structures` tiers plus every LLM tag. A tag
 matches when all its words appear in the subtree. The subtree's words come from
 its identifiers (split on `snake_case` and `camelCase`), its comments, its
-docstring and the constructs it uses (`lambda`, `comprehension`, `generator`,
-`async`, `decorator`, and `recursion` for a self-call). That last part is what
-lets a conceptual tag like `binary search` or `generator` match.
+docstring/JSDoc (including adjacent JSDoc above an `export` wrapper) and the
+constructs it uses (`lambda`, `comprehension`, `generator`, `async`,
+`decorator`, `arrow` in TypeScript, and `recursion` for a self-call). That last
+part is what lets a conceptual tag like `binary search` or `generator` match.
 
-**Output**, one `Subtree` per survivor, the input for #21:
+**Output**, one `Subtree` per survivor, the input for Stage 5:
 
 | Field | |
 | --- | --- |
-| `code` | the subtree's source, dedented, decorators excluded. This is what gets embedded |
-| `kind`, `name` | `function_definition` / `class_definition`, and its name |
+| `code` | the subtree's source, dedented, Python decorators excluded. This is what gets embedded |
+| `kind`, `name` | AST node type (e.g. `function_definition`, `class_definition`, `function_declaration`, `arrow_function`, `method_definition`, `class_declaration`), and its name |
 | `parent` | the enclosing class for a method, else `null` |
 | `start_line`, `end_line` | 1-based, inclusive, in the original file |
 | `anchors` | the tags criterion B found in it |
 
 A file that survives nothing gives an empty set. A file with syntax errors is
-skipped whole, with `syntax error at line N` as the reason. tree-sitter never
-raises, so its error nodes are the signal. GitHub indexes Jinja-templated `.py`
-files that fail exactly like this. Note that tree-sitter's grammar still accepts
-most Python 2 (`print "x"`, `except E, e:`).
+skipped whole, with `syntax error at line N: not valid Python|TypeScript` as the
+reason. tree-sitter never raises, so its error nodes are the signal. GitHub
+indexes Jinja-templated `.py` files that fail exactly like this. Note that
+tree-sitter's Python grammar still accepts most Python 2 (`print "x"`, `except E, e:`).
 
 `tree-sitter` is pinned below 0.26: 0.26.0 corrupts memory while walking large
 trees and segfaults on the standard library's `textwrap.py`.
 
-The tests run on real files in `tests/fixtures/` (CPython's `bisect`,
-`textwrap` and `numbers`, and a cookiecutter-django template). The README there
-says where each one comes from.
+The tests run on real Python files and synthetic representative TypeScript/TSX
+fixtures in `tests/fixtures/`. The README there documents each one.
 
 ## LLM tag service (#7, #22)
 
@@ -459,9 +469,9 @@ it, and sends the model both the code and those tiers. The model keeps the seeds
 worth searching for, adds what they miss, and returns one list, most relevant
 first. Each tag has a `kind`, the #19 query it feeds (`syntactic`, `conceptual` or
 `paradigm`), and a `source`: `seed` if it was already among the tiers, `llm` if the
-model added it. The code sets `source`, not the model. Only Python is supported
-for now: a snippet declared in, detected as, or inferred by the model as another
-language is rejected with `422` (`unsupported_language`).
+model added it. The code sets `source`, not the model. Only Python and TypeScript are supported: a snippet declared in, detected as, or
+inferred by the model as another language (including JavaScript) is rejected
+with `422` (`unsupported_language`).
 
 It lives in `llm/` (`GeminiClient`, `TagSet`, `LlmError`), `models.py`
 (request/response models), and the route and error handler in `app.py`.
@@ -500,7 +510,7 @@ provider outage).
 | `code` | HTTP | Meaning |
 | --- | --- | --- |
 | `empty_source` | 422 | Nothing to extract from |
-| `unsupported_language` | 422 | Declared or detected language is not Python |
+| `unsupported_language` | 422 | Declared or detected language is not Python or TypeScript (JavaScript is rejected) |
 | `llm_not_configured` | 503 | No key: the service is missing `GEMINI_API_KEY` (configuration, not a provider outage) |
 | `llm_auth` | 502 | Our key was rejected (not 401: it is not the user's credential) |
 | `llm_quota_exhausted` | 429 | Free-tier quota spent; `Retry-After` is forwarded |
@@ -557,7 +567,7 @@ engine over MCP with **zero credentials**: it calls
 | Tool | What it runs |
 | --- | --- |
 | `prepare_search` | `pipeline.prepare_search(...)` — deterministic Seed Tags, optional `llm_tags` merge or confirmed `tags` validation, Tag Pool, Query Plan and AST `anchors` |
-| `rank_candidates` | `pipeline.rank_candidates(...)` — hit ingestion (`gh api search/code`, `gh search code --json`, GitHub MCP, or inline `code`), private exclusion, serial `raw.githubusercontent.com` fetches, tree-sitter isolation and UniXcoder ranking |
+| `rank_candidates` | `pipeline.rank_candidates(...)` — hit ingestion (`gh api search/code`, `gh search code --json`, GitHub MCP, or inline `code`), private exclusion, serial `raw.githubusercontent.com` fetches, tree-sitter isolation (Python / TypeScript / TSX) and `CodeRankEmbed` ranking |
 
 - **Startup warmup.** On lifespan startup the server calls `warmup_ranker()` in a
   worker thread so the first `rank_candidates` call pays no model-load delay.

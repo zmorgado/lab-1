@@ -2,7 +2,7 @@
 debug_search.py — one run of pipeline.search, without the server
 -----------------------------------------------------------------
 Calls the same function POST /api/search calls, with the real GitHub client, the
-real LLM service and UniXcoder, so it can be stepped through in a debugger. Put a
+real LLM service and the semantic code ranker, so it can be stepped through in a debugger. Put a
 breakpoint in pipeline.search and launch this file.
 
 Credentials come from the environment or backend/.env, like the service:
@@ -20,7 +20,7 @@ from pathlib import Path
 from snippet_search.config import load_settings
 from snippet_search.github import GitHubClient
 from snippet_search.llm import GeminiClient
-from snippet_search.pipeline import search, unixcoder_rank
+from snippet_search.pipeline import search, semantic_rank
 
 # ~~El ejemplo de docs/research/solution-schematics-v2.md.~~ Raw: el '\r\n' de un
 # comentario tiene que llegar como texto, no como un salto de linea real
@@ -124,7 +124,7 @@ async def main(source: str) -> None:
         print("GEMINI_API_KEY is not set: the run goes on with grep tags only.\n")
 
     async with GitHubClient(settings) as github, GeminiClient(settings) as llm:
-        outcome = await search(github, source, "python", llm=llm, rank=unixcoder_rank)
+        outcome = await search(github, source, "python", llm=llm, rank=semantic_rank)
 
     for run in outcome.queries:
         print(f"query:    [{run.kind}] {run.query.q}" + (f"  ({run.error})" if run.error else ""))

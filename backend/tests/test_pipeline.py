@@ -1,7 +1,7 @@
 """La corrida completa: tags, search/code, contents, AST y ranking.
 
-GitHub y el LLM se mockean en el borde HTTP o con un stub; UniXcoder se
-reemplaza por un Ranker falso, porque lo que se prueba es el encadenado y no el
+GitHub y el LLM se mockean en el borde HTTP o con un stub; el ranker semantico
+se reemplaza por un Ranker falso, porque lo que se prueba es el encadenado y no el
 modelo (#21 AC). Los archivos que devuelve contents son los fixtures reales.
 """
 
@@ -192,7 +192,7 @@ async def test_a_full_run_ranks_the_surviving_subtrees(github: GitHubClient) -> 
     assert scores == sorted(scores, reverse=True)
     assert [r.rank for r in outcome.results] == [1, 2, 3, 4]
     assert outcome.results[0].locations[0].repo == "example-org/sorting-utils"
-    # UniXcoder recibe el snippet y el codigo de cada subarbol
+    # El ranker recibe el snippet y el codigo de cada subarbol
     query, snippets = rank.calls[0]
     assert query.startswith("def insert_sorted")
     assert all(snippet.startswith("def ") for snippet in snippets)
@@ -482,9 +482,9 @@ async def test_rank_candidates_fetches_public_files_via_raw_github_without_auth(
     }
 
 
-def test_warmup_ranker_loads_unixcoder(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_warmup_ranker_loads_ranker(monkeypatch: pytest.MonkeyPatch) -> None:
     called = []
-    monkeypatch.setattr(pipeline, "_unixcoder", lambda: called.append(True))
+    monkeypatch.setattr(pipeline, "_ranker", lambda: called.append(True))
 
     warmup_ranker()
 
@@ -889,3 +889,101 @@ async def test_actionable_errors_give_recovery_guidance_and_validate_into_error_
     assert search_err.code == ERROR_NOTHING_TO_SEARCH
     assert llm_err.code == ERROR_LLM_QUOTA and llm_err.message == "quota hit"
     assert gh_err.code == "rate_limited" and gh_err.message == ERROR_MESSAGES["rate_limited"]
+
+
+# --- TypeScript (#63) ---------------------------------------------------------
+
+TS_INSERT_SORTED = '''
+/** Insert value into sorted array keeping order. */
+export function insertSorted<T>(items: T[], value: T): T[] {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (value < items[mid]) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  items.splice(low, 0, value);
+  return items;
+}
+'''
+
+
+def test_prepare_search_supports_typescript_and_rejects_javascript() -> None:
+    plan = prepare_search(TS_INSERT_SORTED, language="typescript")
+
+    assert plan.tiers.is_fallback is False
+    assert "insertSorted" in plan.tiers.structures
+    assert plan.planned_queries()[0].q is not None
+    assert plan.planned_queries()[0].q.endswith("language:typescript")
+
+    with pytest.raises(SearchError) as exc:
+        prepare_search(TS_INSERT_SORTED, language="javascript")
+    assert exc.value.code == ERROR_UNSUPPORTED_LANGUAGE
+
+    # Python declarado con codigo TypeScript sigue fallando
+    with pytest.raises(SearchError) as mismatch:
+        prepare_search(TS_INSERT_SORTED, language="python")
+    assert mismatch.value.code == ERROR_UNSUPPORTED_LANGUAGE
+
+
+@respx.mock
+async def test_search_and_rank_candidates_run_end_to_end_for_typescript(
+    github: GitHubClient,
+) -> None:
+    ts_hit = item("example-org/ts-utils", "src/bisect.ts")
+    tsx_hit = item("example-org/ts-utils", "src/RankList.tsx")
+    mock_search(ts_hit, tsx_hit)
+    respx.get(f"{API}/repos/example-org/ts-utils/contents/src/bisect.ts").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "content": base64.b64encode(
+                    (FIXTURES / "ts_binary_search.ts.txt").read_bytes()
+                ).decode(),
+                "encoding": "base64",
+            },
+        )
+    )
+    respx.get(f"{API}/repos/example-org/ts-utils/contents/src/RankList.tsx").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "content": base64.b64encode(
+                    (FIXTURES / "ts_component.tsx.txt").read_bytes()
+                ).decode(),
+                "encoding": "base64",
+            },
+        )
+    )
+
+    outcome = await search(github, TS_INSERT_SORTED, "typescript", llm=StubLlm(), rank=StubRanker())
+
+    assert all(run.query.q.endswith("language:typescript") for run in outcome.queries)
+    # Solo insortRight comparte el ancla 'splice' / 'insert' con TS_INSERT_SORTED
+    assert {r.name for r in outcome.results} == {"insortRight"}
+
+    # Path .tsx dispara parser TSX dentro de rank_candidates
+    tsx_candidate = CandidateFile.from_location(
+        repo="example-org/ts-ui",
+        path="components/RankList.tsx",
+        code=(FIXTURES / "ts_component.tsx.txt").read_text(encoding="utf-8"),
+    )
+    tsx_outcome = await rank_candidates(
+        "export function Demo(items: string[]) {\n"
+        "  const clean = items.filter(Boolean);\n"
+        "  return (\n"
+        "    <ul>\n"
+        "      {clean.map((x) => <li>{x}</li>)}\n"
+        "    </ul>\n"
+        "  );\n"
+        "}\n",
+        [tsx_candidate],
+        language="typescript",
+        anchors=("filtered",),
+        rank=StubRanker(),
+    )
+    assert [r.name for r in tsx_outcome.results] == ["RankList"]

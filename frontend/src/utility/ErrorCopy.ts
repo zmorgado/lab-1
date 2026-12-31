@@ -39,7 +39,7 @@ const COPY: Record<string, string> = {
 
   nothing_to_search:
     'There is nothing distinctive enough in this snippet to search for. Paste a function or a class with names of its own.',
-  unsupported_language: 'Only Python can be searched for now.',
+  unsupported_language: 'Only Python and TypeScript can be searched for now.',
   invalid_tag: "One of the tags can't go into a search. Go back to the snippet and propose the tags again.",
 
   // --- modelo ---------------------------------------------------------------

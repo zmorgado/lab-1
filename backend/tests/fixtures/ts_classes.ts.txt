@@ -1,0 +1,107 @@
+function sealed(constructor: Function): void {
+  Object.seal(constructor);
+}
+
+export abstract class BaseSorter<T> {
+  abstract compare(left: T, right: T): number;
+
+  emptyStub(): void {}
+
+  commentOnlyStub(): void {
+    // nothing to do yet
+  }
+
+  notImplementedStub(): number {
+    throw new Error("Not implemented");
+  }
+}
+
+@sealed
+export class PrioritySorter<T> extends BaseSorter<T> {
+  private readonly keyFn: (item: T) => number;
+
+  constructor(keyFn: (item: T) => number) {
+    super();
+    this.keyFn = keyFn;
+  }
+
+  compare(left: T, right: T): number { return this.keyFn(left) - this.keyFn(right); }
+
+  /** Sort items using a nested comparator helper. */
+  sortItems(items: readonly T[]): T[] {
+    function helperCompare(a: number, b: number): number {
+      return a - b;
+    }
+    const copy = [...items];
+    copy.sort((a, b) => helperCompare(this.keyFn(a), this.keyFn(b)));
+    return copy;
+  }
+
+  scoreArrow = (item: T): number => {
+    const base = this.keyFn(item);
+    const weight = base > 0 ? base * 2 : 0;
+    return weight;
+  };
+
+  longReport(items: readonly T[]): string[] {
+    const lines: string[] = [];
+    const total = items.length;
+    lines.push(`count=${total}`);
+    let sum = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    for (const item of items) {
+      const value = this.keyFn(item);
+      sum += value;
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+    const avg = total > 0 ? sum / total : 0;
+    lines.push(`sum=${sum}`);
+    lines.push(`min=${min}`);
+    lines.push(`max=${max}`);
+    lines.push(`avg=${avg}`);
+    lines.push(`range=${max - min}`);
+    lines.push(`head=${items[0]}`);
+    lines.push(`tail=${items[total - 1]}`);
+    lines.push(`sorted=${total > 1}`);
+    lines.push(`positive=${sum > 0}`);
+    lines.push(`negative=${sum < 0}`);
+    lines.push(`zero=${sum === 0}`);
+    lines.push(`even=${total % 2 === 0}`);
+    lines.push(`odd=${total % 2 === 1}`);
+    lines.push(`firstScore=${total > 0 ? this.keyFn(items[0]) : 0}`);
+    lines.push(`lastScore=${total > 0 ? this.keyFn(items[total - 1]) : 0}`);
+    lines.push(`doubleSum=${sum * 2}`);
+    lines.push(`halfSum=${sum / 2}`);
+    lines.push(`squareSum=${sum * sum}`);
+    lines.push(`bounded=${avg >= min && avg <= max}`);
+    lines.push(`empty=${total === 0}`);
+    lines.push(`single=${total === 1}`);
+    lines.push(`pair=${total === 2}`);
+    lines.push(`many=${total > 5}`);
+    lines.push(`huge=${total > 100}`);
+    lines.push(`done=true`);
+    lines.push(`version=1`);
+    lines.push(`format=text`);
+    lines.push(`section=summary`);
+    lines.push(`status=ok`);
+    lines.push(`end=true`);
+    lines.push(`marker=a`);
+    lines.push(`marker=b`);
+    lines.push(`marker=c`);
+    lines.push(`marker=d`);
+    lines.push(`marker=e`);
+    lines.push(`marker=f`);
+    lines.push(`marker=g`);
+    lines.push(`marker=h`);
+    lines.push(`marker=i`);
+    lines.push(`marker=j`);
+    lines.push(`marker=k`);
+    return lines;
+  }
+}
+
+export abstract class EmptyAbstract {
+  abstract run(): void;
+}

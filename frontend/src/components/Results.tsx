@@ -4,12 +4,18 @@ import Elapsed from '@/components/Elapsed'
 import StatusLine from '@/components/StatusLine'
 import StepHeading from '@/components/StepHeading'
 import type { Explanation, Explanations } from '@/types/Explanations'
+import type { CodeLanguage, SupportedLanguage } from '@/types/Language'
 import type { SearchOutcome, SubtreeMatch } from '@/types/SearchOutcome'
 import { errorCode, explanationCopy } from '@/utility/ErrorCopy'
 
-type ResultsProps = { outcome: SearchOutcome; explanations: Explanations; actions: ReactNode }
+type ResultsProps = {
+  language: SupportedLanguage
+  outcome: SearchOutcome
+  explanations: Explanations
+  actions: ReactNode
+}
 
-export default function Results({ outcome, explanations, actions }: ResultsProps) {
+export default function Results({ language, outcome, explanations, actions }: ResultsProps) {
   const notes = explanations.status === 'ready' ? explanations.byRank : null
   return (
     <section aria-labelledby="results-heading" className="mt-16">
@@ -27,14 +33,14 @@ export default function Results({ outcome, explanations, actions }: ResultsProps
           Repositories in order of their closest match. The cosine compares each piece of code with
           yours in{' '}
           <a
-            href="https://arxiv.org/html/2203.03850v1#S3"
+            href="https://huggingface.co/nomic-ai/CodeRankEmbed"
             target="_blank"
             rel="noreferrer"
             className="text-alert border-alert hover:border-alert"
           >
-            UniXcoder
+            CodeRankEmbed
           </a>
-          's embedding space: the closer to 1, the more alike they are.
+          &apos;s embedding space: the closer to 1, the more alike they are.
         </p>
       )}
       {/* Las explicaciones llegan despues, sin frenar la lista (#43) */}
@@ -87,6 +93,11 @@ export default function Results({ outcome, explanations, actions }: ResultsProps
                 <Subtree
                   key={`${subtree.startLine}-${subtree.name}`}
                   subtree={subtree}
+                  language={
+                    language === 'typescript' && file.path.toLowerCase().endsWith('.tsx')
+                      ? 'tsx'
+                      : language
+                  }
                   explanation={notes?.get(subtree.rank)}
                 />
               ))}
@@ -98,7 +109,15 @@ export default function Results({ outcome, explanations, actions }: ResultsProps
   )
 }
 
-function Subtree({ subtree, explanation }: { subtree: SubtreeMatch; explanation?: Explanation }) {
+function Subtree({
+  subtree,
+  language,
+  explanation,
+}: {
+  subtree: SubtreeMatch
+  language: CodeLanguage
+  explanation?: Explanation
+}) {
   const id = useId()
   const lines = `lines ${subtree.startLine}–${subtree.endLine}`
   // El subrayado tambien se dice en el label: el color solo no alcanza
@@ -143,6 +162,7 @@ function Subtree({ subtree, explanation }: { subtree: SubtreeMatch; explanation?
       <CodeBlock
         code={subtree.code}
         startLine={subtree.startLine}
+        language={language}
         highlights={explanation?.highlights}
         label={`Code of ${subtree.name}, ${lines}${underlined ? `, underlined ${underlined}` : ''}`}
       />

@@ -1,8 +1,8 @@
 """
 tester.py — Semantic Similarity Comparator
 ------------------------------------------
-Compares two code snippets using UniXcoder in encoder-only mode
-with a 1023-token limit (maximum supported by the model).
+Compares two code snippets (.py, .ts, or .tsx) using the configured semantic
+code ranker (`nomic-ai/CodeRankEmbed` by default, override with EMBEDDING_MODEL).
 Prints the similarity score and a resource/time report.
 
 Usage:
@@ -12,15 +12,13 @@ Example:
     python scripts/tester.py scripts/word_freq_A.py scripts/word_freq_B.py
 """
 
+import os
 import sys
 import time
 import tracemalloc
-import os
 
 import psutil
-import torch
-from snippet_search.embeddings.encoder_only_VE import verify_code_semantics
-from snippet_search.embeddings.unixcoder import UniXcoder
+from snippet_search.embeddings.ranker import load_ranker, verify_code_semantics
 
 
 def read_script(path: str) -> str:
@@ -76,7 +74,7 @@ def measure_resources(func, *args, **kwargs):
 
 
 def print_report(scores, script1: str, script2: str, metrics: dict,
-                 orig_tokens1: int, orig_tokens2: int):
+                 orig_tokens1: int, orig_tokens2: int, *, model_name: str, max_tokens: int):
     """Print a formatted similarity score and resource report."""
     score = scores[0]
 
@@ -96,9 +94,10 @@ def print_report(scores, script1: str, script2: str, metrics: dict,
     print("  SEMANTIC SIMILARITY REPORT")
     print("=" * 60)
 
-    print(f"\n  Script 1 : {os.path.basename(script1)}")
+    print(f"\n  Model    : {model_name}")
+    print(f"  Script 1 : {os.path.basename(script1)}")
     print(f"  Script 2 : {os.path.basename(script2)}")
-    print(f"  Token limit: 1023 tokens (model maximum)")
+    print(f"  Token limit: {max_tokens} tokens")
     print(f"\n  Cosine Similarity : {score:.4f}")
     print(f"  Verdict           : {verdict}")
 
@@ -130,7 +129,7 @@ def print_report(scores, script1: str, script2: str, metrics: dict,
 
 def main():
     if len(sys.argv) != 3:
-        print("Usage: python tester.py <script1.py> <script2.py>")
+        print("Usage: python tester.py <script1.py|ts|tsx> <script2.py|ts|tsx>")
         print("Example: python tester.py word_freq_A.py word_freq_B.py")
         sys.exit(1)
 
@@ -147,23 +146,28 @@ def main():
     script1 = read_script(script1_path)
     script2 = read_script(script2_path)
 
-    # Count tokens before inference (no truncation, model handles it)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = UniXcoder("microsoft/unixcoder-base").to(device)
-    model.eval()
-
-    orig_tokens1 = len(model.tokenizer.tokenize(script1))
-    orig_tokens2 = len(model.tokenizer.tokenize(script2))
+    # Load model before inference and count raw tokens without truncation
+    model = load_ranker()
+    orig_tokens1 = len(model.tokenizer.encode(script1, add_special_tokens=False))
+    orig_tokens2 = len(model.tokenizer.encode(script2, add_special_tokens=False))
 
     # Measure similarity + resources
-    # verify_code_semantics handles truncation internally with max_length=1023
     def run_inference():
         return verify_code_semantics(script1, [script2], model=model)
 
     scores, metrics = measure_resources(run_inference)
 
     # Print report
-    print_report(scores, script1_path, script2_path, metrics, orig_tokens1, orig_tokens2)
+    print_report(
+        scores,
+        script1_path,
+        script2_path,
+        metrics,
+        orig_tokens1,
+        orig_tokens2,
+        model_name=model.model_name,
+        max_tokens=model.max_tokens,
+    )
     print(f"  Token counts — Original: {orig_tokens1} | Modified: {orig_tokens2}")
     print()
 

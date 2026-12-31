@@ -2,8 +2,9 @@
 
 Expone unicamente el motor especializado (`prepare_search` y `rank_candidates`):
 extraccion/planificacion de tags con AST y ranking semantico con tree-sitter +
-UniXcoder. No requiere `GITHUB_TOKEN` ni `GEMINI_API_KEY`; el agente cliente
-expande tags con su propio LLM y busca en GitHub con su propia credencial.
+embeddings (`CodeRankEmbed` por defecto). No requiere `GITHUB_TOKEN` ni
+`GEMINI_API_KEY`; el agente cliente expande tags con su propio LLM y busca en
+GitHub con su propia credencial.
 """
 
 from __future__ import annotations
@@ -30,29 +31,29 @@ from .pipeline import (
     Ranker,
     RawFetcher,
     SearchError,
-    unixcoder_rank,
+    semantic_rank,
     warmup_ranker,
 )
 
 SERVER_INSTRUCTIONS = """\
-Zero-credential functional Python code search engine (tree-sitter AST isolation + UniXcoder semantic ranking).
+Zero-credential functional Python and TypeScript code search engine (tree-sitter AST isolation + CodeRankEmbed semantic ranking).
 
 When to invoke:
-- Debugging circuit-breaker: after >= 2 failed fix attempts or oscillating tests on the same Python function or class.
-- Refactor planning: before editing an existing non-trivial Python function or class.
-- Pre-handoff hardening: reviewing complex reusable Python logic (parsers, retries, concurrency, caching, AST or data transforms).
+- Debugging circuit-breaker: after >= 2 failed fix attempts or oscillating tests on the same Python or TypeScript function or class.
+- Refactor planning: before editing an existing non-trivial Python or TypeScript function or class.
+- Pre-handoff hardening: reviewing complex reusable Python or TypeScript logic (parsers, retries, concurrency, caching, AST or data transforms).
 
 When NOT to invoke:
-- Greenfield prompts with no concrete Python snippet body yet.
+- Greenfield prompts with no concrete Python or TypeScript snippet body yet.
 - Automatic hooks on every micro-edit.
 - Trivial CRUD or app-specific glue code.
-- Non-Python code (only Python snippets are supported right now).
+- Unsupported languages (only 'python' and 'typescript' are supported; JavaScript is rejected).
 
 Orchestration workflow:
-1. Call `prepare_search(source=...)` to extract deterministic Seed Tags (`tiers`).
-2. Expand semantic tags (`syntactic`, `conceptual`, `paradigm`) with your own LLM and call `prepare_search(source=..., llm_tags=[...])` to build `queries` and `anchors`.
+1. Call `prepare_search(source=..., language='python' | 'typescript')` to extract deterministic Seed Tags (`tiers`).
+2. Expand semantic tags (`syntactic`, `conceptual`, `paradigm`) with your own LLM and call `prepare_search(source=..., language=..., llm_tags=[...])` to build `queries` and `anchors`.
 3. Run GitHub code search strictly in series (one query at a time, never in parallel) using your own `gh` CLI or GitHub MCP.
-4. Call `rank_candidates(source=..., hits=..., anchors=..., query_text=..., max_results=5)` to isolate and rank public Candidate Subtrees.
+4. Call `rank_candidates(source=..., language=..., hits=..., anchors=..., query_text=..., max_results=5)` to isolate and rank public Candidate Subtrees.
 5. Compare the ranked results against your Snippet using your own LLM; if `results` is empty, follow `hint` instead of retrying blindly.
 """
 
@@ -67,7 +68,7 @@ def create_mcp_server(
     warmup: bool = True,
     background_warmup: bool = False,
     warmup_fn: Callable[[], None] = warmup_ranker,
-    rank: Ranker = unixcoder_rank,
+    rank: Ranker = semantic_rank,
     raw_client: RawFetcher | None = None,
 ) -> MCPServer:
     """Construye el servidor MCP validando configuracion sin credenciales de GitHub."""
@@ -80,7 +81,7 @@ def create_mcp_server(
             if background_warmup:
                 # En stdio el warmup no debe bloquear el handshake initialize
                 threading.Thread(
-                    target=warmup_fn, name="unixcoder-warmup", daemon=True
+                    target=warmup_fn, name="ranker-warmup", daemon=True
                 ).start()
             else:
                 await asyncio.to_thread(warmup_fn)
@@ -95,21 +96,21 @@ def create_mcp_server(
     @server.tool(
         name="prepare_search",
         description=(
-            "Extract deterministic Seed Tags from a Python Snippet, optionally merge "
+            "Extract deterministic Seed Tags from a Python or TypeScript Snippet, optionally merge "
             "semantic tags expanded by your own LLM (`llm_tags`) or validate confirmed "
             "`tags`, and return a Query Plan (`tiers`, `pool`, `queries`, `anchors`) "
             "without calling GitHub or Gemini. Call this first when triggered (debugging "
             "stuck >= 2 attempts, refactoring an existing non-trivial function/class, or "
-            "hardening complex Python logic); skip greenfield prompts, trivial CRUD, and "
-            "non-Python code."
+            "hardening complex logic); skip greenfield prompts, trivial CRUD, and "
+            "unsupported languages."
         ),
     )
     def prepare_search_tool(
         source: Annotated[
-            str, Field(description="The Python Snippet (function, class, or code block)")
+            str, Field(description="The Python or TypeScript Snippet (function, class, or code block)")
         ],
         language: Annotated[
-            str, Field(description="Only 'python' is supported for now; case-insensitive")
+            str, Field(description="Supported: 'python' or 'typescript'; case-insensitive")
         ] = "python",
         llm_tags: Annotated[
             list[TagIn] | None,
@@ -151,14 +152,14 @@ def create_mcp_server(
         description=(
             "Deduplicate public GitHub search hits, exclude private repositories, fetch "
             "missing public file contents serially from raw.githubusercontent.com, isolate "
-            "Python Candidate Subtrees with tree-sitter, and rank them with UniXcoder "
-            "cosine similarity. Defaults to `max_results=5` to protect your context "
+            "Python or TypeScript Candidate Subtrees with tree-sitter, and rank them with "
+            "CodeRankEmbed cosine similarity. Defaults to `max_results=5` to protect your context "
             "window. When `results` is empty, read `hint` before retrying."
         ),
     )
     async def rank_candidates_tool(
         source: Annotated[
-            str, Field(description="The target Python Snippet to compare candidates against")
+            str, Field(description="The target Python or TypeScript Snippet to compare candidates against")
         ],
         hits: Annotated[
             dict[str, Any] | list[dict[str, Any]],
@@ -171,7 +172,7 @@ def create_mcp_server(
             ),
         ],
         language: Annotated[
-            str, Field(description="Only 'python' is supported for now; case-insensitive")
+            str, Field(description="Supported: 'python' or 'typescript'; case-insensitive")
         ] = "python",
         anchors: Annotated[
             list[str] | None,
@@ -242,7 +243,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--no-warmup",
         action="store_true",
         default=not env_warmup,
-        help="Skip preloading UniXcoder during server startup",
+        help="Skip preloading the semantic code ranker during server startup",
     )
     args = parser.parse_args(argv)
 

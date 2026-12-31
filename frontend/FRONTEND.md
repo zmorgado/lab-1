@@ -2,10 +2,7 @@
 
 React + TypeScript + Vite frontend for LAB #1. `@` is aliased to `src/` (`vite.config.ts`, both tsconfigs).
 
-One page in three steps (#38): paste or attach a Python snippet, confirm the tags
-the search will use, read the results grouped by repository. It talks only to
-the backend and knows nothing about GitHub's API. See `CLAUDE.md` at the repo
-root for the layering and the visual system, and issue #1 for the pipeline.
+One page in three steps (#38, #63): pick Python or TypeScript, paste or attach a `.py`, `.ts`, or `.tsx` snippet, confirm the tags the search will use, and read the results grouped by repository. It talks only to the backend and knows nothing about GitHub's API. See `CLAUDE.md` at the repo root for the layering and the visual system, and issue #1 for the pipeline.
 
 ## Running it
 
@@ -30,7 +27,7 @@ A preview spends one LLM call (if `GEMINI_API_KEY` is configured on the backend)
 user edits spends neither. Without `GEMINI_API_KEY`, preview still works using AST tags only and result explanations are skipped. Explaining the results spends one more LLM call and
 no GitHub budget; nothing is called when the search found nothing. A search spends up to three
 code-search requests out of 10 per minute, shared by everyone, and the first one
-after a backend restart also loads UniXcoder.
+after a backend restart also loads `nomic-ai/CodeRankEmbed` (the default semantic code ranker).
 
 ## Commands
 

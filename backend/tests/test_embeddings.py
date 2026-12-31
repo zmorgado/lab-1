@@ -1,21 +1,84 @@
-"""Tests unitarios de `verify_code_semantics` sin descargar pesos de UniXcoder (#50)."""
+"""Tests unitarios del ranker semantico sin descargar pesos (#50, #63)."""
 
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
+
+import pytest
 import torch
 
-from snippet_search.embeddings.encoder_only_VE import MAX_TOKENS, verify_code_semantics
+from snippet_search.embeddings.ranker import (
+    DEFAULT_MODEL,
+    MAX_TOKENS,
+    CodeRankerModel,
+    Pooling,
+    _pool,
+    profile_for,
+    verify_code_semantics,
+)
 
 PAD_TOKEN_ID = 1
 
 
-class FakeUniXcoder:
-    """Dobles livianos de tokenizador y forward deterministico con mean pooling."""
+class FakeTokenizer:
+    """Tokenizer deterministico que registra cada llamada sin usar Hugging Face."""
 
     def __init__(self) -> None:
-        self.tokenize_calls: list[dict[str, object]] = []
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(
+        self,
+        text: str | list[str],
+        *,
+        padding: bool | str = False,
+        truncation: bool = True,
+        max_length: int = MAX_TOKENS,
+        return_tensors: str = "pt",
+    ) -> dict[str, torch.Tensor]:
+        assert return_tensors == "pt"
+        items = [text] if isinstance(text, str) else list(text)
+        self.calls.append(
+            {
+                "texts": items,
+                "padding": padding,
+                "truncation": truncation,
+                "max_length": max_length,
+            }
+        )
+        rows: list[list[int]] = []
+        masks: list[list[int]] = []
+        for item in items:
+            ids = [2 + (ord(ch) % 6) for ch in item]
+            if truncation:
+                ids = ids[: max_length - 2]
+            seq = [2] + ids + [5]
+            mask = [1] * len(seq)
+            if padding == "max_length":
+                pad_len = max_length - len(seq)
+                seq = seq + [PAD_TOKEN_ID] * pad_len
+                mask = mask + [0] * pad_len
+            elif padding is True:
+                pass
+            rows.append(seq)
+            masks.append(mask)
+        if padding is True:
+            target = max(len(r) for r in rows)
+            for row, mask in zip(rows, masks):
+                pad_len = target - len(row)
+                row.extend([PAD_TOKEN_ID] * pad_len)
+                mask.extend([0] * pad_len)
+        return {
+            "input_ids": torch.tensor(rows, dtype=torch.long),
+            "attention_mask": torch.tensor(masks, dtype=torch.long),
+        }
+
+
+class FakeEncoderModel:
+    """Encoder deterministico que devuelve estados ocultos por token sin padding."""
+
+    def __init__(self) -> None:
         self.forward_shapes: list[tuple[int, ...]] = []
-        # Embeddings fijos de 4 dimensiones por token id para validar paridad matematica
         self._table = torch.tensor(
             [
                 [0.0, 0.0, 0.0, 0.0],
@@ -30,92 +93,125 @@ class FakeUniXcoder:
             dtype=torch.float32,
         )
 
-    def tokenize(
+    def __call__(
         self,
-        inputs: list[str],
-        mode: str = "<encoder-only>",
-        max_length: int = 512,
-        padding: bool = False,
-    ) -> list[list[int]]:
-        self.tokenize_calls.append(
-            {
-                "inputs": list(inputs),
-                "mode": mode,
-                "max_length": max_length,
-                "padding": padding,
-            }
-        )
-        rows: list[list[int]] = []
-        for text in inputs:
-            ids = [2 + (ord(ch) % 6) for ch in text][: max_length - 4]
-            seq = [2, 3, 4] + ids + [5]
-            if padding:
-                seq = seq + [PAD_TOKEN_ID] * (max_length - len(seq))
-            rows.append(seq)
-        return rows
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> SimpleNamespace:
+        self.forward_shapes.append(tuple(input_ids.shape))
+        # El primer token varia levemente segun la suma de tokens reales para distinguir CLS
+        hidden = self._table[input_ids].clone()
+        if attention_mask is not None:
+            real_count = attention_mask.sum(dim=1, keepdim=True).to(hidden.dtype)
+            hidden[:, 0, 0] = hidden[:, 0, 0] + (real_count.squeeze(-1) * 0.05)
+        return SimpleNamespace(last_hidden_state=hidden)
 
-    def __call__(self, source_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        self.forward_shapes.append(tuple(source_ids.shape))
-        mask = source_ids.ne(PAD_TOKEN_ID)
-        token_embeddings = self._table[source_ids]
-        sentence_embeddings = (token_embeddings * mask.unsqueeze(-1)).sum(
-            dim=1
-        ) / mask.sum(dim=-1, keepdim=True)
-        return token_embeddings, sentence_embeddings
+
+def _make_ranker(
+    *,
+    pooling: Pooling = "cls",
+    max_tokens: int = MAX_TOKENS,
+    query_prefix: str = "",
+) -> tuple[CodeRankerModel, FakeTokenizer, FakeEncoderModel]:
+    tokenizer = FakeTokenizer()
+    encoder = FakeEncoderModel()
+    ranker = CodeRankerModel(
+        tokenizer=tokenizer,
+        model=encoder,
+        device=torch.device("cpu"),
+        max_tokens=max_tokens,
+        pooling=pooling,
+        query_prefix=query_prefix,
+        model_name="fake/model",
+    )
+    return ranker, tokenizer, encoder
 
 
 def _padded_batch_scores(
-    query: str, snippets: list[str], model: FakeUniXcoder
+    query: str, snippets: list[str], ranker: CodeRankerModel
 ) -> list[float]:
-    query_tokens = model.tokenize(
-        [query], max_length=MAX_TOKENS, mode="<encoder-only>", padding=True
+    query_text = f"{ranker.query_prefix}{query}" if ranker.query_prefix else query
+    q_enc = ranker.tokenizer(
+        [query_text],
+        padding="max_length",
+        truncation=True,
+        max_length=ranker.max_tokens,
     )
-    code_tokens = model.tokenize(
-        snippets, max_length=MAX_TOKENS, mode="<encoder-only>", padding=True
+    c_enc = ranker.tokenizer(
+        snippets,
+        padding="max_length",
+        truncation=True,
+        max_length=ranker.max_tokens,
     )
     with torch.no_grad():
-        _, query_emb = model(torch.tensor(query_tokens, dtype=torch.long))
-        _, code_embs = model(torch.tensor(code_tokens, dtype=torch.long))
-    norm_query = torch.nn.functional.normalize(query_emb, p=2, dim=1)
-    norm_code = torch.nn.functional.normalize(code_embs, p=2, dim=1)
+        q_out = ranker.model(**q_enc)
+        c_out = ranker.model(**c_enc)
+        q_emb = _pool(q_out.last_hidden_state, q_enc["attention_mask"], ranker.pooling, torch)
+        c_emb = _pool(c_out.last_hidden_state, c_enc["attention_mask"], ranker.pooling, torch)
+    norm_query = torch.nn.functional.normalize(q_emb, p=2, dim=1)
+    norm_code = torch.nn.functional.normalize(c_emb, p=2, dim=1)
     scores = torch.mm(norm_query, norm_code.T).squeeze(0).tolist()
     return scores if isinstance(scores, list) else [scores]
 
 
+def test_profile_for_uses_native_nomic_and_remote_codesage() -> None:
+    nomic = profile_for(DEFAULT_MODEL)
+    assert nomic.pooling == "cls"
+    assert nomic.add_eos_token is False
+    assert nomic.default_query_prefix == ""
+    assert nomic.trust_remote_code is False
+
+    codesage = profile_for("codesage/codesage-small-v2")
+    assert codesage.pooling == "mean"
+    assert codesage.add_eos_token is True
+    assert codesage.trust_remote_code is True
+
+    custom = profile_for("org/custom-encoder")
+    assert custom.pooling == "mean"
+    assert custom.add_eos_token is False
+    assert custom.trust_remote_code is False
+
+
 def test_verify_code_semantics_returns_empty_list_when_there_are_no_candidates() -> None:
-    model = FakeUniXcoder()
+    ranker, tokenizer, encoder = _make_ranker()
 
-    assert verify_code_semantics("def f():\n    return 1\n", [], model=model) == []
-    assert model.tokenize_calls == []
-    assert model.forward_shapes == []
+    assert verify_code_semantics("def f():\n    return 1\n", [], model=ranker) == []
+    assert tokenizer.calls == []
+    assert encoder.forward_shapes == []
 
 
-def test_verify_code_semantics_encodes_query_once_and_each_candidate_one_at_a_time_without_padding() -> (
+def test_verify_code_semantics_encodes_query_once_and_candidates_one_at_a_time_without_padding() -> (
     None
 ):
-    model = FakeUniXcoder()
+    ranker, tokenizer, encoder = _make_ranker()
     query = "def add(a, b): return a + b"
-    candidates = ["x = 1", "def longer_helper(alpha, beta, gamma): return alpha * beta + gamma", "y"]
+    candidates = [
+        "x = 1",
+        "def longer_helper(alpha, beta, gamma): return alpha * beta + gamma",
+        "y",
+    ]
 
-    scores = verify_code_semantics(query, candidates, model=model)
+    scores = verify_code_semantics(query, candidates, model=ranker)
 
     assert len(scores) == len(candidates)
-    assert len(model.tokenize_calls) == 1 + len(candidates)
-    assert len(model.forward_shapes) == 1 + len(candidates)
+    assert len(tokenizer.calls) == 1 + len(candidates)
+    assert len(encoder.forward_shapes) == 1 + len(candidates)
 
-    for call in model.tokenize_calls:
-        assert len(call["inputs"]) == 1
-        assert call["mode"] == "<encoder-only>"
-        assert call["max_length"] == MAX_TOKENS
+    for call in tokenizer.calls:
+        assert len(call["texts"]) == 1
         assert call["padding"] is False
+        assert call["truncation"] is True
+        assert call["max_length"] == MAX_TOKENS
 
-    # Cada forward recibe un batch de 1 y su largo real (muy menor a 1023)
-    for shape in model.forward_shapes:
+    for shape in encoder.forward_shapes:
         assert shape[0] == 1
         assert shape[1] < MAX_TOKENS
 
 
-def test_verify_code_semantics_matches_padded_batch_scores_and_ranking_order() -> None:
+@pytest.mark.parametrize("pooling", ["cls", "mean"])
+def test_verify_code_semantics_matches_padded_batch_scores_and_ranking_order(
+    pooling: Pooling,
+) -> None:
     query = "def insert_sorted(items, value): return sorted(items + [value])"
     candidates = [
         "a = 1",
@@ -123,11 +219,11 @@ def test_verify_code_semantics_matches_padded_batch_scores_and_ranking_order() -
         "def helper(x, y, z): return (x, y, z) * 4",
         query,
     ]
-    serial_model = FakeUniXcoder()
-    batch_model = FakeUniXcoder()
+    serial_ranker, _, _ = _make_ranker(pooling=pooling)
+    batch_ranker, _, _ = _make_ranker(pooling=pooling)
 
-    serial_scores = verify_code_semantics(query, candidates, model=serial_model)
-    batch_scores = _padded_batch_scores(query, candidates, batch_model)
+    serial_scores = verify_code_semantics(query, candidates, model=serial_ranker)
+    batch_scores = _padded_batch_scores(query, candidates, batch_ranker)
 
     assert len(serial_scores) == len(batch_scores)
     for serial, batch in zip(serial_scores, batch_scores):
@@ -136,3 +232,27 @@ def test_verify_code_semantics_matches_padded_batch_scores_and_ranking_order() -
     serial_order = sorted(range(len(candidates)), key=lambda i: serial_scores[i], reverse=True)
     batch_order = sorted(range(len(candidates)), key=lambda i: batch_scores[i], reverse=True)
     assert serial_order == batch_order
+
+
+def test_query_prefix_is_prepended_only_to_the_query() -> None:
+    prefix = "Represent this query for searching relevant code: "
+    ranker, tokenizer, _ = _make_ranker(query_prefix=prefix)
+    query = "const add = (a: number, b: number) => a + b"
+    candidate = "function sum(x: number, y: number) { return x + y; }"
+
+    verify_code_semantics(query, [candidate], model=ranker)
+
+    assert tokenizer.calls[0]["texts"] == [f"{prefix}{query}"]
+    assert tokenizer.calls[1]["texts"] == [candidate]
+
+
+def test_embed_normalizes_vectors_and_warns_when_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ranker, _, _ = _make_ranker(pooling="cls", max_tokens=16)
+
+    with caplog.at_level(logging.WARNING, logger="snippet_search.embeddings.ranker"):
+        vec = ranker.embed("x" * 80, is_query=False)
+
+    assert abs(float(torch.linalg.vector_norm(vec).item()) - 1.0) < 1e-6
+    assert any("truncated at max_tokens=16" in record.message for record in caplog.records)

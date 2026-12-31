@@ -237,7 +237,7 @@ describe('confirming the tags', () => {
 
   it.each([
     ['nothing_to_search', /nothing distinctive/i],
-    ['unsupported_language', /only python/i],
+    ['unsupported_language', /only python and typescript/i],
   ])('explains %s before any search runs', async (code, copy) => {
     let searched = false
     server.use(
@@ -904,5 +904,117 @@ describe('a file', () => {
     // Cerrado de entrada: el `q` entero no tapa los resultados
     expect(details?.open).toBe(false)
     expect(within(details!).getByText('conceptual: "sort by value" ranking language:python')).toBeTruthy()
+  })
+})
+
+// --- soporte TypeScript (#63) ------------------------------------------------
+
+const TS_METHOD = 'export const rankItems = (items: number[]): number[] => items.sort((a, b) => a - b)\n'
+const TSX_COMPONENT = 'export function RankList({ items }: { items: string[] }) {\n  return <ul>{items.map(i => <li key={i}>{i}</li>)}</ul>\n}\n'
+
+const TS_PREVIEW = {
+  pool: pooled('syntactic', 'seed', 'rankItems', 'sort'),
+  queries: [{ kind: 'syntactic', tags: ['rankItems', 'sort'], dropped: [], q: 'rankItems sort language:typescript' }],
+  llm: { error: null },
+  is_fallback: false,
+}
+
+describe('TypeScript support', () => {
+  it('toggles to TypeScript, accepts .ts and .tsx files, rejects .py, and highlights TS/TSX', async () => {
+    const user = userEvent.setup({ applyAccept: false })
+    const { container } = render(<Search />)
+
+    await user.click(screen.getByRole('button', { name: 'TypeScript' }))
+    expect(screen.getByRole('button', { name: 'TypeScript' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Python' }).getAttribute('aria-pressed')).toBe('false')
+
+    await user.upload(
+      screen.getByLabelText(/attach a \.ts \/ \.tsx file/i),
+      new File([METHOD], 'ranking.py', { type: 'text/x-python' }),
+    )
+    expect(await screen.findByText(/only \.ts or \.tsx files/i)).toBeTruthy()
+    expect(snippetBox().value).toBe('')
+
+    await user.upload(
+      screen.getByLabelText(/attach a \.ts \/ \.tsx file/i),
+      new File([TS_METHOD], 'rank.ts', { type: 'text/typescript' }),
+    )
+    expect(await screen.findByDisplayValue(/rankItems/)).toHaveProperty('value', TS_METHOD)
+    expect(screen.queryByText(/only \.ts or \.tsx files/i)).toBeNull()
+
+    await user.upload(
+      screen.getByLabelText(/attach a \.ts \/ \.tsx file/i),
+      new File([TSX_COMPONENT], 'RankList.tsx', { type: 'text/typescript' }),
+    )
+    expect(await screen.findByDisplayValue(/RankList/)).toHaveProperty('value', TSX_COMPONENT)
+
+    const layer = container.querySelector('pre[aria-hidden="true"]')
+    expect(layer?.querySelector('.token.keyword')?.textContent).toBe('export')
+    expect(Array.from(layer?.querySelectorAll('.token.tag') ?? [], el => el.textContent)).toContain('ul')
+  })
+
+  it('sends language typescript on preview, replan, and search, and renders tsx results', async () => {
+    const sentBodies: Record<string, unknown[]> = { preview: [], search: [] }
+    server.use(
+      http.post(`${API}/api/search/preview`, async ({ request }) => {
+        const body = (await request.json()) as { tags?: SentTag[]; language?: string }
+        sentBodies.preview.push(body)
+        return HttpResponse.json(body.tags ? replanned(body.tags, []) : TS_PREVIEW)
+      }),
+      http.post(`${API}/api/search`, async ({ request }) => {
+        sentBodies.search.push(await request.json())
+        return HttpResponse.json({
+          results: [
+            {
+              rank: 1,
+              score: 0.92,
+              sha: 'sha-tsx',
+              locations: [at('ts-org/ui', 'src/RankList.tsx')],
+              queries: [{ kind: 'syntactic', q: 'rankItems language:typescript' }],
+              name: 'RankList',
+              node: 'function_declaration',
+              parent: null,
+              start_line: 1,
+              end_line: 3,
+              code: TSX_COMPONENT,
+            },
+          ],
+        })
+      }),
+      noExplanations(),
+    )
+    const user = userEvent.setup()
+    render(<Search />)
+
+    await user.click(screen.getByRole('button', { name: 'TypeScript' }))
+    await proposeTags(user, TS_METHOD)
+    await screen.findByRole('list', { name: /syntactic/i })
+    expect(screen.getByRole('button', { name: 'TypeScript' })).toHaveProperty('disabled', true)
+
+    await user.click(screen.getByRole('button', { name: /^sort/ }))
+    await waitFor(() => expect(sentBodies.preview).toHaveLength(2))
+    expect(sentBodies.preview[0]).toEqual({ source: TS_METHOD, language: 'typescript' })
+    expect(sentBodies.preview[1]).toMatchObject({ source: TS_METHOD, language: 'typescript' })
+
+    await user.click(screen.getByRole('button', { name: /search with these tags/i }))
+    const article = await screen.findByRole('article', { name: 'RankList' })
+    expect(sentBodies.search[0]).toEqual({
+      source: TS_METHOD,
+      language: 'typescript',
+      tags: [{ tag: 'rankItems', kind: 'syntactic' }],
+    })
+    const code = within(article).getByLabelText(/code of RankList/i)
+    expect(Array.from(code.querySelectorAll('.token.tag'), el => el.textContent)).toContain('ul')
+  })
+
+  it('mentions TypeScript when the snippet did not parse in TypeScript mode', async () => {
+    server.use(previewRoute({ ...TS_PREVIEW, is_fallback: true }))
+    const user = userEvent.setup()
+    render(<Search />)
+
+    await user.click(screen.getByRole('button', { name: 'TypeScript' }))
+    await proposeTags(user, TS_METHOD)
+
+    expect(await screen.findByText(/didn't parse as TypeScript/i)).toBeTruthy()
   })
 })

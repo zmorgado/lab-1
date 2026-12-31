@@ -5,6 +5,7 @@ import Failure from '@/components/Failure'
 import Results from '@/components/Results'
 import SnippetForm from '@/components/SnippetForm'
 import TagConfirmation from '@/components/TagConfirmation'
+import { DEFAULT_LANGUAGE } from '@/constants/api'
 import {
   toConfirmedTags,
   toExplainItems,
@@ -15,6 +16,7 @@ import {
 } from '@/model/Search'
 import { searchService } from '@/services/SearchService'
 import type { Explanations } from '@/types/Explanations'
+import type { SupportedLanguage } from '@/types/Language'
 import type { SearchOutcome } from '@/types/SearchOutcome'
 import type { Step } from '@/types/Step'
 import type { TagPreview } from '@/types/TagPreview'
@@ -22,6 +24,7 @@ import { addTag, toggleTag } from '@/utility/TagEdits'
 
 export default function Search() {
   const [snippet, setSnippet] = useState('')
+  const [language, setLanguage] = useState<SupportedLanguage>(DEFAULT_LANGUAGE)
   const [state, setState] = useState<Step>({ step: 'editing' })
   // Solo cuenta la respuesta del ultimo rearmado: una vieja pisaria la edicion
   const lastPlan = useRef(0)
@@ -29,7 +32,7 @@ export default function Search() {
   async function proposeTags() {
     setState({ step: 'loadingTags' })
     try {
-      const preview = toTagPreview(await searchService.preview(snippet))
+      const preview = toTagPreview(await searchService.preview(snippet, language))
       setState({ step: 'confirming', preview })
     } catch (error) {
       setState({ step: 'failed', at: 'tags', error })
@@ -43,7 +46,7 @@ export default function Search() {
     const tags = toConfirmedTags(preview)
     if (tags.length === 0) return
     try {
-      const raw = await searchService.plan(snippet, tags)
+      const raw = await searchService.plan(snippet, tags, language)
       if (plan !== lastPlan.current) return
       setState(current =>
         current.step === 'confirming' ? { ...current, preview: withDropped(current.preview, raw) } : current,
@@ -56,7 +59,9 @@ export default function Search() {
   async function runSearch(preview: TagPreview) {
     setState({ step: 'searching', preview })
     try {
-      const outcome = toSearchOutcome(await searchService.search(snippet, toConfirmedTags(preview)))
+      const outcome = toSearchOutcome(
+        await searchService.search(snippet, toConfirmedTags(preview), language),
+      )
       setState({ step: 'done', preview, outcome, explanations: { status: 'idle' } })
       void explainResults(outcome)
     } catch (error) {
@@ -100,29 +105,30 @@ export default function Search() {
           Snippet search
         </h1>
         <p className="mt-4 max-w-prose text-xl leading-normal">
-          Paste a Python snippet, and this page looks for code on GitHub conceptually and functionally
-          similar regardless of syntax deviation from the original code. Conceptual and functional
-          similarity is computed by vector embeddings and cosine similarity on{' '}
+          Paste a Python or TypeScript snippet, and this page looks for code on GitHub conceptually and
+          functionally similar regardless of syntax deviation from the original code. Conceptual and
+          functional similarity is computed by vector embeddings and cosine similarity on{' '}
           <a
-            href="https://arxiv.org/html/2203.03850v1#S3"
+            href="https://huggingface.co/nomic-ai/CodeRankEmbed"
             target="_blank"
             rel="noreferrer"
             className="text-alert border-alert hover:border-alert"
           >
-            UnixCoder
+            CodeRankEmbed
           </a>.
         </p>
         <p className="mt-4 max-w-prose text-pencil">
           First it proposes the tags it will search with: you can add, edit, and finally confirm them.
-          Lastly it ranks what it
-          finds by how close each piece of code is to yours. Python only. A search takes tens of
-          seconds, and its GitHub budget is shared by everyone using the page: about three searches a
-          minute between all of you.
+          Lastly it ranks what it finds by how close each piece of code is to yours. Python and
+          TypeScript. A search takes tens of seconds, and its GitHub budget is shared by everyone using
+          the page: about three searches a minute between all of you.
         </p>
       </header>
 
       <SnippetForm
         snippet={snippet}
+        language={language}
+        onLanguageChange={setLanguage}
         onChange={setSnippet}
         onSubmit={proposeTags}
         locked={!editing}
@@ -134,6 +140,7 @@ export default function Search() {
 
       {preview && (
         <TagConfirmation
+          language={language}
           preview={preview}
           onToggle={(kind, text) => editTags(toggleTag(preview, kind, text))}
           onAdd={(kind, text) => editTags(addTag(preview, kind, text))}
@@ -163,6 +170,7 @@ export default function Search() {
 
       {state.step === 'done' && (
         <Results
+          language={language}
           outcome={state.outcome}
           explanations={state.explanations}
           actions={

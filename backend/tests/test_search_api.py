@@ -29,7 +29,7 @@ SEARCH_CODE = "https://api.github.com/search/code"
 
 
 def no_model(query: str, snippets: list[str]) -> list[float]:
-    raise AssertionError("these tests should not reach UniXcoder")
+    raise AssertionError("these tests should not reach the embedding ranker")
 
 
 def _gemini_response(tags: dict = MODEL_TAGS) -> dict:
@@ -365,3 +365,48 @@ def test_the_preview_and_the_confirmed_tags_are_typed_in_openapi(client: TestCli
     request = schema["components"]["schemas"]["SearchRequest"]["properties"]
     assert "tags" in request
     assert {"tag", "kind"} <= schema["components"]["schemas"]["TagIn"]["properties"].keys()
+
+
+# --- TypeScript (#63) ---------------------------------------------------------
+
+TS_SNIPPET = """\
+/** Sort numbers ascending. */
+export function sortScores(items: number[]): number[] {
+  return [...items].sort((a, b) => a - b);
+}
+"""
+
+
+@respx.mock
+def test_preview_and_search_emit_language_typescript_and_reject_javascript(
+    client: TestClient,
+) -> None:
+    ts_tags = {"tags": [{"tag": "sort", "kind": "syntactic"}], "language": "TypeScript"}
+    respx.post(GEMINI_URL).mock(return_value=httpx.Response(200, json=_gemini_response(ts_tags)))
+    github = respx.get(SEARCH_CODE).mock(return_value=httpx.Response(200, json=EMPTY_SEARCH))
+
+    preview = client.post(
+        "/api/search/preview", json={"source": TS_SNIPPET, "language": "typescript"}
+    )
+    assert preview.status_code == 200
+    assert preview.json()["queries"][0]["q"] == "sort language:typescript"
+
+    run = client.post(
+        "/api/search",
+        json={
+            "source": TS_SNIPPET,
+            "language": "typescript",
+            "tags": [{"tag": "sort", "kind": "syntactic"}],
+        },
+    )
+    assert run.status_code == 200
+    assert github.calls.last.request.url.params["q"] == "sort language:typescript"
+
+    # Si el LLM infiere JavaScript, se rechaza estrictamente aunque se haya declarado typescript
+    js_tags = {"tags": [{"tag": "sort", "kind": "syntactic"}], "language": "JavaScript"}
+    respx.post(GEMINI_URL).mock(return_value=httpx.Response(200, json=_gemini_response(js_tags)))
+    rejected = client.post(
+        "/api/search/preview", json={"source": TS_SNIPPET, "language": "typescript"}
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["code"] == "unsupported_language"

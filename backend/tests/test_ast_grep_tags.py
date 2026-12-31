@@ -194,3 +194,124 @@ def test_looks_like_other_language_detects_non_python_syntax(snippet: str) -> No
 )
 def test_looks_like_other_language_keeps_valid_and_broken_python(snippet: str) -> None:
     assert looks_like_other_language(snippet) is False
+
+
+# --- TypeScript (#63) ---------------------------------------------------------
+
+TS_RANK = '''
+import { sortBy } from "lodash/fp";
+import fs from "node:fs/promises";
+import type { Item } from "@acme/core/types";
+import "./local-helper";
+
+interface ScoreEntry {
+  key: string;
+  score: number;
+}
+
+type ScoreMap = Record<string, number>;
+
+enum Order {
+  Asc,
+  Desc,
+}
+
+/** Rank dictionary entries by numeric value. @param scores map of items */
+export const rankByValue = async (scores: ScoreMap): Promise<ScoreEntry[]> => {
+  // cosine similarity ranking
+  const ctrl = new AbortController();
+  const entries = sortBy((entry: ScoreEntry) => entry.score, []);
+  console.log(entries.length, ctrl);
+  return entries.filter((entry) => entry.score > 0);
+};
+'''
+
+
+def test_typescript_candidates_split_by_tier_with_normalized_imports_and_jsdoc() -> None:
+    tiers = extract_tags(TS_RANK, language="typescript")
+
+    assert not tiers.is_fallback
+    # Relative './local-helper' y 'node:fs/promises' -> 'fs' (<3 chars) quedan afuera
+    assert tiers.imports == ("lodash", "@acme/core")
+    assert "AbortController" in tiers.apis
+    assert "sortBy" in tiers.apis
+    assert "filter" in tiers.apis
+    assert "console" not in tiers.apis
+    assert "log" not in tiers.apis
+    assert "length" not in tiers.apis
+    # No se emite la palabra literal 'arrow' en structures
+    assert "arrow" not in tiers.structures
+    assert tiers.structures == ("ScoreEntry", "ScoreMap", "Order", "rankByValue")
+    # JSDoc sin etiquetas @param ('entries' es generico en TS) + comentario //
+    assert tiers.domain == ("rank", "dictionary", "cosine", "similarity", "ranking")
+
+
+def test_typescript_supports_require_and_tsx_snippets() -> None:
+    snippet = '''
+const parser = require("fast-parser/v2");
+export function TagBadge({ label }: { label: string }) {
+  return <span>{parser.format(label)}</span>;
+}
+'''
+    tiers = extract_tags(snippet, language="typescript")
+
+    assert not tiers.is_fallback
+    assert tiers.imports == ("fast-parser",)
+    assert "format" in tiers.apis
+    assert tiers.structures == ("TagBadge",)
+
+
+def test_typescript_regex_fallback_handles_broken_snippets_and_skips_directives() -> None:
+    broken = '''
+// @ts-ignore
+/* eslint-disable no-console */
+import { debounce } from "lodash";
+// debounce burst events
+export const handleInput = (value: string) => {
+  // TODO: throttle rapid updates
+  return debounce(fetchData(value), 200
+'''
+    tiers = extract_tags(broken, language="typescript")
+
+    assert tiers.is_fallback
+    assert "lodash" in tiers.imports
+    assert "fetchData" in tiers.apis
+    assert "handleInput" in tiers.structures
+    # 'debounce' ya entro por apis, asi que se excluye de domain
+    assert tiers.domain == ("burst", "events", "throttle", "rapid", "updates")
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "def rank(items):\n    return sorted(items)\n",
+        "from operator import itemgetter\n\ndef f(x):\n",
+        "package main\n\nfunc main() {}",
+        "pub fn solve(x: i32) -> i32 {\n    let mut y = x;\n    y\n}",
+        "#include <vector>\n",
+        "public class App {\n    public static void main(String[] args) {}\n}",
+        "def rank(items)\n  items.sort\nend",
+        "SELECT id, name FROM users WHERE active = 1;",
+    ],
+    ids=["python_def", "python_from_import", "go", "rust", "cpp", "java", "ruby", "sql"],
+)
+def test_looks_like_other_language_for_typescript_rejects_foreign_languages(
+    snippet: str,
+) -> None:
+    assert looks_like_other_language(snippet, language="typescript") is True
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        TS_RANK,
+        "   \n  ",
+        "private async fetchUser(id: string): Promise<void> {\n  const res = await fetch(id\n",
+        'export const note = () => {\n  const text = "def fake(): pass";\n  return text\n',
+    ],
+    ids=["valid_ts", "blank", "pasted_private_method_broken", "python_inside_ts_string"],
+)
+def test_looks_like_other_language_for_typescript_keeps_valid_and_broken_ts(
+    snippet: str,
+) -> None:
+    assert looks_like_other_language(snippet, language="typescript") is False

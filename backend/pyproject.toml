@@ -5,7 +5,7 @@ description = "Snippet search pipeline for LAB #1: paste code, find equivalent c
 requires-python = ">=3.12"
 dependencies = [
     "torch>=2.8.0",
-    "transformers>=4.57.6",
+    "transformers>=5.0.0",
     "psutil>=6.0.0",
     "fastapi>=0.141.1",
     "httpx>=0.28.1",
@@ -15,6 +15,7 @@ dependencies = [
     # textwrap.py de la stdlib); 0.25.2 los recorre bien
     "tree-sitter>=0.25.2,<0.26",
     "tree-sitter-python>=0.25.0",
+    "tree-sitter-typescript>=0.23.2",
     "mcp>=2.4.1,<3",
 ]
 

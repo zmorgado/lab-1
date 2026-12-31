@@ -85,13 +85,13 @@ def test_another_declared_language_is_rejected_before_calling_the_model(
 
 
 @respx.mock
-def test_non_python_syntax_is_rejected_before_calling_the_model(client: TestClient) -> None:
+def test_unsupported_syntax_is_rejected_before_calling_the_model(client: TestClient) -> None:
     gemini = respx.post(GEMINI_URL).mock(
         return_value=httpx.Response(200, json=_gemini_response())
     )
 
     response = client.post(
-        "/api/tags", json={"source": "function rank(items) {\n  return items.sort();\n}"}
+        "/api/tags", json={"source": "package main\n\nfunc rank() int {\n    return 1\n}"}
     )
 
     assert response.status_code == 422
@@ -99,6 +99,47 @@ def test_non_python_syntax_is_rejected_before_calling_the_model(client: TestClie
     assert body["code"] == "unsupported_language"
     assert "fallback" not in body
     assert not gemini.called
+
+
+@respx.mock
+def test_typescript_tags_are_supported_and_javascript_is_strictly_rejected(
+    client: TestClient,
+) -> None:
+    ts_snippet = "export const rankItems = (items: number[]) => items.sort((a, b) => a - b);"
+    ts_tags = {"tags": [{"tag": "sort", "kind": "syntactic"}], "language": "TypeScript"}
+    gemini = respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(ts_tags)}]}}]},
+        )
+    )
+
+    ok_explicit = client.post("/api/tags", json={"source": ts_snippet, "language": "typescript"})
+    assert ok_explicit.status_code == 200
+    assert ok_explicit.json()["language"] == "TypeScript"
+
+    ok_inferred = client.post("/api/tags", json={"source": ts_snippet})
+    assert ok_inferred.status_code == 200
+    assert ok_inferred.json()["language"] == "TypeScript"
+
+    # TypeScript declarado como Python sigue rechazado antes de llamar al modelo
+    calls_before = gemini.call_count
+    mismatch = client.post("/api/tags", json={"source": ts_snippet, "language": "python"})
+    assert mismatch.status_code == 422
+    assert mismatch.json()["code"] == "unsupported_language"
+    assert gemini.call_count == calls_before
+
+    # JavaScript inferido se rechaza estrictamente aunque se haya declarado TypeScript
+    js_tags = {"tags": [{"tag": "sort", "kind": "syntactic"}], "language": "JavaScript"}
+    respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(js_tags)}]}}]},
+        )
+    )
+    rejected_js = client.post("/api/tags", json={"source": ts_snippet, "language": "typescript"})
+    assert rejected_js.status_code == 422
+    assert rejected_js.json()["code"] == "unsupported_language"
 
 
 @respx.mock

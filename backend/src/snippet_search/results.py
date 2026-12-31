@@ -53,7 +53,7 @@ class Candidate:
 
     file: MergedFile
     subtree: Subtree
-    # Coseno de UniXcoder contra el snippet
+    # Coseno del ranker semantico contra el snippet
     score: float
 
 

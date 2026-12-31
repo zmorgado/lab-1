@@ -1,0 +1,59 @@
+/**
+ * Locate the leftmost index where target can be inserted while keeping items sorted.
+ * @param items Sorted array of values.
+ * @param target Value to position.
+ */
+export function bisectLeft<T>(items: readonly T[], target: T): number {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (items[mid] < target) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+/** Insert target into a sorted array without breaking order. */
+export const insortRight = <T>(items: T[], target: T): T[] => {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (target < items[mid]) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  items.splice(low, 0, target);
+  return items;
+};
+
+/** Compute binary search rank recursively. */
+export function recursiveBisect(items: number[], target: number, low = 0, high = items.length): number {
+  if (low >= high) {
+    return low;
+  }
+  const mid = (low + high) >>> 1;
+  if (items[mid] < target) {
+    return recursiveBisect(items, target, mid + 1, high);
+  }
+  return recursiveBisect(items, target, low, mid);
+}
+
+/** Async helper demonstrating await construct anchor. */
+export async function loadSortedItems(url: string): Promise<number[]> {
+  const response = await fetch(url);
+  const values: number[] = await response.json();
+  return values.sort((a, b) => a - b);
+}
+
+export function* iterPairs<T>(items: readonly T[]): Generator<[T, T]> {
+  for (let i = 0; i + 1 < items.length; i += 2) {
+    yield [items[i], items[i + 1]];
+  }
+}

@@ -40,7 +40,7 @@ class TagsRequest(BaseModel):
     source: str = Field(description="The pasted snippet, as text")
     language: str | None = Field(
         default=None,
-        description="Optional, GitHub's spelling ('Python'). Saves the model inferring it",
+        description="Optional, GitHub's spelling ('Python' or 'TypeScript'). Saves the model inferring it",
     )
 
 
@@ -70,7 +70,7 @@ class TagIn(BaseModel):
 class PreviewRequest(BaseModel):
     source: str = Field(description="The pasted snippet, as text")
     language: str = Field(
-        default="python", description="Only Python for now; case-insensitive"
+        default="python", description="Supported: 'python' or 'typescript'; case-insensitive"
     )
     tags: list[TagIn] | None = Field(
         default=None,
@@ -84,7 +84,7 @@ class PreviewRequest(BaseModel):
 
 
 class SearchRequest(PreviewRequest):
-    # El techo es lo que llega a UniXcoder: no hay mas resultados que esos
+    # El techo es lo que llega al ranker semantico: no hay mas resultados que esos
     max_results: int = Field(
         default=DEFAULT_MAX_RESULTS,
         ge=1,
@@ -125,9 +125,9 @@ class PreviewResponse(DomainModel):
 
 
 class PrepareSearchRequest(BaseModel):
-    source: str = Field(description="The pasted Python snippet, as text")
+    source: str = Field(description="The pasted Python or TypeScript snippet, as text")
     language: str = Field(
-        default="python", description="Only Python for now; case-insensitive"
+        default="python", description="Supported: 'python' or 'typescript'; case-insensitive"
     )
     llm_tags: list[TagIn] | None = Field(
         default=None,
@@ -196,12 +196,17 @@ class ResultQueryOut(DomainModel):
 
 class ResultOut(DomainModel):
     rank: int
-    score: float = Field(description="UniXcoder cosine against the snippet")
+    score: float = Field(description="Semantic cosine similarity against the snippet")
     sha: str
     locations: list[LocationOut] = Field(description="Every public repo with this content")
     queries: list[ResultQueryOut] = Field(description="The queries that found its file")
     name: str
-    node: str = Field(description="function_definition or class_definition")
+    node: str = Field(
+        description=(
+            "AST node type (e.g. function_definition, class_definition, "
+            "function_declaration, arrow_function, method_definition, class_declaration)"
+        )
+    )
     parent: str | None
     start_line: int
     end_line: int

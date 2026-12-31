@@ -1,18 +1,31 @@
 import { Highlight } from 'prism-react-renderer'
 import type { LineRange } from '@/types/Explanations'
+import type { CodeLanguage } from '@/types/Language'
 import { CODE_THEME } from '@/utility/CodeTheme'
 
 // `highlights`: lineas del archivo que van subrayadas en --signal
-type CodeBlockProps = { code: string; startLine: number; label: string; highlights?: LineRange[] }
+type CodeBlockProps = {
+  code: string
+  startLine: number
+  label: string
+  language: CodeLanguage
+  highlights?: LineRange[]
+}
 
-export default function CodeBlock({ code, startLine, label, highlights = [] }: CodeBlockProps) {
+export default function CodeBlock({
+  code,
+  startLine,
+  label,
+  language,
+  highlights = [],
+}: CodeBlockProps) {
   const lastLine = startLine + code.split('\n').length - 1
   // El ancho del numero mas largo, para que el codigo arranque en la misma columna
   const gutter = `${String(lastLine).length}ch`
   const marked = (line: number) => highlights.some(({ start, end }) => start <= line && line <= end)
 
   return (
-    <Highlight theme={CODE_THEME} code={code.replace(/\n$/, '')} language="python">
+    <Highlight theme={CODE_THEME} code={code.replace(/\n$/, '')} language={language}>
       {({ style, tokens, getLineProps, getTokenProps }) => (
         // Se scrollea adentro de su bloque, asi que tiene que poder enfocarse
         <pre

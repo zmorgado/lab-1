@@ -25,6 +25,7 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from .ast_grep_tags import extract_tags, looks_like_other_language
 from .config import Settings, load_settings
 from .github import ERROR_QUERY_INVALID, GitHubClient, GitHubError, RateLimit
 from .llm import (
@@ -46,13 +47,14 @@ from .models import (
     TagsResponse,
 )
 from .pipeline import (
+    ERROR_UNSUPPORTED_LANGUAGE,
     Ranker,
     SearchError,
     ensure_supported_language,
-    extract_python_tags,
+    extract_seed_tags,
     preview,
     search,
-    unixcoder_rank,
+    semantic_rank,
 )
 
 # 'owner/name', el formato que devuelve search/code en repository.full_name
@@ -109,9 +111,9 @@ def _llm_error_response(error: LlmError, *, fallback: str | None = None) -> JSON
     return JSONResponse(status_code=status, content=content, headers=headers)
 
 
-def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) -> FastAPI:
+def create_app(settings: Settings | None = None, rank: Ranker = semantic_rank) -> FastAPI:
     """Arma la app. Recibe Settings ya resueltos para que los tests no toquen el
-    entorno, y el Ranker para que no carguen UniXcoder."""
+    entorno, y el Ranker para que no carguen el modelo de embeddings."""
     resolved = settings if settings is not None else load_settings()
 
     @asynccontextmanager
@@ -220,8 +222,18 @@ def create_app(settings: Settings | None = None, rank: Ranker = unixcoder_rank) 
     @app.post("/api/tags", response_model=TagsResponse)
     async def extract_tags_route(llm: LlmDep, payload: TagsRequest) -> TagsResponse | Response:
         if payload.language is not None:
-            ensure_supported_language(payload.language)
-        tiers = extract_python_tags(payload.source)
+            normalized = ensure_supported_language(payload.language)
+            tiers = extract_seed_tags(payload.source, normalized)
+        elif not looks_like_other_language(payload.source, "python"):
+            tiers = extract_tags(payload.source, "python")
+        elif not looks_like_other_language(payload.source, "typescript"):
+            tiers = extract_tags(payload.source, "typescript")
+        else:
+            raise SearchError(
+                "The snippet does not appear to be written in Python or TypeScript. "
+                "Only Python ('python') and TypeScript ('typescript') snippets are supported.",
+                ERROR_UNSUPPORTED_LANGUAGE,
+            )
         try:
             result = await llm.extract_tags(
                 payload.source, language=payload.language, tiers=tiers

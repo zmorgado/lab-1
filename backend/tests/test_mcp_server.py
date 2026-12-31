@@ -288,3 +288,61 @@ async def test_mcp_tools_return_actionable_tool_errors_with_stable_codes() -> No
             text = res.content[0].text
             assert f"[{expected_code}]" in text
             assert expected_text.lower() in text.lower()
+
+
+async def test_mcp_prepare_search_and_rank_candidates_support_typescript() -> None:
+    server = create_mcp_server(warmup=False, rank=StubRanker())
+    ts_snippet = (
+        "export function insertSorted<T>(items: T[], value: T): T[] {\n"
+        "  let low = 0;\n"
+        "  let high = items.length;\n"
+        "  while (low < high) {\n"
+        "    const mid = (low + high) >>> 1;\n"
+        "    if (value < items[mid]) high = mid;\n"
+        "    else low = mid + 1;\n"
+        "  }\n"
+        "  items.splice(low, 0, value);\n"
+        "  return items;\n"
+        "}\n"
+    )
+    ts_code = (FIXTURES / "ts_binary_search.ts.txt").read_text(encoding="utf-8")
+
+    async with Client(server) as client:
+        plan_res = await client.call_tool(
+            "prepare_search",
+            {"source": ts_snippet, "language": "typescript"},
+        )
+        assert not plan_res.is_error
+        plan = PrepareSearchResponse.model_validate(plan_res.structured_content)
+        assert plan.queries[0].q is not None
+        assert plan.queries[0].q.endswith("language:typescript")
+
+        rank_res = await client.call_tool(
+            "rank_candidates",
+            {
+                "source": ts_snippet,
+                "language": "typescript",
+                "hits": [
+                    {
+                        "repo": "example-org/ts-utils",
+                        "path": "src/bisect.ts",
+                        "sha": "sha-ts-bisect",
+                        "code": ts_code,
+                    }
+                ],
+                "anchors": plan.anchors,
+                "query_text": {q.kind: q.q for q in plan.queries if q.q is not None},
+            },
+        )
+        assert not rank_res.is_error
+        ranked = RankResponse.model_validate(rank_res.structured_content)
+        # insortRight comparte el ancla 'splice' / 'insert' de prepare_search
+        assert {r.name for r in ranked.results} == {"insortRight"}
+
+        # JavaScript sigue rechazado estrictamente en MCP
+        js_res = await client.call_tool(
+            "prepare_search",
+            {"source": ts_snippet, "language": "javascript"},
+        )
+        assert js_res.is_error is True
+        assert f"[{ERROR_UNSUPPORTED_LANGUAGE}]" in js_res.content[0].text

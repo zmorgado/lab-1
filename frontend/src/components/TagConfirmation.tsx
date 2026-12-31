@@ -2,7 +2,9 @@ import { useState, type FormEvent } from 'react'
 import Button from '@/components/Button'
 import StatusLine from '@/components/StatusLine'
 import StepHeading from '@/components/StepHeading'
+import { languageOption } from '@/constants/api'
 import { AST_KIND, MAX_TAG_LENGTH } from '@/constants/tags'
+import type { SupportedLanguage } from '@/types/Language'
 import type { TagGroup, TagPreview } from '@/types/TagPreview'
 import { modelFallbackCopy } from '@/utility/ErrorCopy'
 
@@ -16,6 +18,7 @@ const KINDS = new Map([
 const SOURCE_LABELS = { ast: 'AST', model: 'model', you: 'you' } as const
 
 type TagConfirmationProps = {
+  language: SupportedLanguage
   preview: TagPreview
   onToggle: (kind: string, text: string) => void
   onAdd: (kind: string, text: string) => void
@@ -26,6 +29,7 @@ type TagConfirmationProps = {
 }
 
 export default function TagConfirmation({
+  language,
   preview,
   onToggle,
   onAdd,
@@ -36,6 +40,7 @@ export default function TagConfirmation({
 }: TagConfirmationProps) {
   const astOnly = preview.groups.every(group => group.kind === AST_KIND)
   const nothingSelected = preview.groups.every(group => group.tags.every(tag => !tag.selected))
+  const languageLabel = languageOption(language).label
 
   return (
     <section aria-labelledby="tags-heading" className="mt-16">
@@ -62,7 +67,7 @@ export default function TagConfirmation({
         ))}
       {preview.textScan && (
         <p className="mt-3 max-w-prose text-base text-pencil">
-          The snippet didn't parse as Python, so its AST tags come from a scan of the text instead.
+          The snippet didn't parse as {languageLabel}, so its AST tags come from a scan of the text instead.
         </p>
       )}
 

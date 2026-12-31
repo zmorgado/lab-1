@@ -1,16 +1,13 @@
-"""Extraccion de tags de un snippet, estilo grep (#4).
+"""Extraccion de tags de un snippet, estilo grep (#4, #63).
 
 Etapa 1. Port de docs/research/generacion-de-tags-query.py: saca candidatos en
 tres niveles (APIs, estructuras, palabras de dominio). Armar la query con ellos
 es de query.py, que los toma en ese orden para que al truncar queden los mejores.
 
-Los saca del AST cuando el snippet parsea: no ve 'sorted(' dentro de un string
-ni de un comentario, y el docstring es el docstring. Un snippet que no parsea
-(incompleto, sangrado) cae al regex sobre el texto suelto, que igual saca
-tags: un snippet pegado suele llegar roto.
-
-Los comentarios, que el AST descarta, se leen con tokenize en los dos caminos
-(#35): sus palabras van al nivel de dominio, despues de las de los docstrings.
+En Python los saca de `ast` (con fallback regex si no parsea) y lee comentarios
+con `tokenize`. En TypeScript usa `tree-sitter-typescript` (con fallback a TSX
+y luego regex si tampoco parsea) y lee comentarios JSDoc / `//` / `/* */` desde
+el propio arbol.
 """
 
 from __future__ import annotations
@@ -24,8 +21,8 @@ import tokenize
 from collections.abc import Container, Iterable
 from dataclasses import dataclass
 
-# Los patrones de abajo son de Python: con otro lenguaje darian tags sin sentido
-SUPPORTED_LANGUAGES = frozenset({"python"})
+# Lenguajes soportados por Stage 1 y Stage 4
+SUPPORTED_LANGUAGES = frozenset({"python", "typescript"})
 
 # Aparecen en cualquier snippet, asi que no ayudan a encontrar este. Los
 # builtins con mas senal ('sorted', 'map', 'open') quedan afuera de la lista
@@ -75,6 +72,145 @@ COMMENT_MARKERS = frozenset({"todo", "fixme", "hack"})
 PREPROCESSOR_FOREIGN_PATTERN = re.compile(
     r"(?m)^\s*#\s*include\s*[<\"][^>\"\n]+[>\"]|<\?php\b"
 )
+
+# Keywords y nombres genericos de TypeScript/JavaScript sin senal discriminativa.
+# Se preservan APIs utiles como map, filter, reduce, sort, find, Set, Map, fetch, URL, etc.
+TS_KEYWORDS = frozenset(
+    {
+        "const", "let", "var", "function", "return", "async", "await",
+        "export", "import", "from", "default", "class", "extends", "implements",
+        "interface", "type", "enum", "namespace", "public", "private",
+        "protected", "readonly", "abstract", "static", "new", "this", "super",
+        "typeof", "keyof", "infer", "instanceof", "void", "null", "undefined",
+        "true", "false", "try", "catch", "finally", "throw", "switch", "case",
+        "break", "continue", "while", "for", "else", "yield", "declare",
+        "module", "satisfies", "asserts", "unknown", "never", "any", "string",
+        "number", "boolean", "bigint", "symbol", "object", "constructor",
+        "override", "get", "set", "as", "in", "of",
+    }
+)
+TS_GENERIC_NAMES = frozenset(
+    {
+        "console", "log", "warn", "error", "info", "debug",
+        "Array", "Object", "String", "Number", "Boolean", "Promise", "Error",
+        "length", "toString", "valueOf", "push", "pop", "shift", "unshift",
+        "keys", "values", "entries", "forEach", "indexOf", "includes",
+        "join", "split", "trim", "slice", "concat", "hasOwnProperty", "then",
+        "catch",
+    }
+)
+TS_IGNORED_IDENTIFIERS = TS_GENERIC_NAMES | TS_KEYWORDS
+
+TS_COMMENT_DIRECTIVE_PATTERN = re.compile(
+    r"^\s*(?:///?|/\*+)\s*(?:"
+    r"@ts-(?:ignore|expect-error|nocheck)\b"
+    r"|eslint-(?:disable|enable)\b"
+    r"|prettier-ignore\b"
+    r"|<\s*reference\b"
+    r"|(?:istanbul|c8|v8)\s+ignore\b"
+    r")",
+    re.IGNORECASE,
+)
+TS_JSDOC_TAG_PATTERN = re.compile(
+    r"@(?:param|returns?|type|template|throws|deprecated|example|see|override"
+    r"|readonly|typedef|callback|property|default|public|private|protected)\b",
+    re.IGNORECASE,
+)
+
+# Strings (incluidos template literals) y comentarios de TS/JS para limpiar antes de regex
+TS_STRING_OR_COMMENT_PATTERN = re.compile(
+    r"`(?:\\.|[^`\\])*`?"
+    r'|"(?:\\.|[^"\\\n])*"?'
+    r"|'(?:\\.|[^'\\\n])*'?"
+    r"|/\*[\s\S]*?(?:\*/|$)"
+    r"|//[^\n]*"
+)
+TS_COMMENT_PATTERN = re.compile(r"/\*[\s\S]*?\*/|//[^\n]*")
+TS_IMPORT_PATTERN = re.compile(
+    r"""(?:^\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]"""
+    r"""|\brequire\s*\(\s*['"]([^'"]+)['"]\s*\))""",
+    re.MULTILINE,
+)
+TS_DEFINITION_PATTERN = re.compile(
+    r"(?m)^\s*(?:export\s+(?:default\s+)?)?"
+    r"(?:(?:abstract\s+)?class|async\s+function\*?|function\*?|interface|type|enum)\s+"
+    r"([A-Za-z_$][\w$]*)"
+    r"|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*"
+    r"(?:async\s+)?(?:function\*?\b|\([^)\n]*\)\s*(?::[^=\n]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
+)
+TS_CALL_PATTERN = re.compile(r"(\b(?:function|class|new)\s+)?\b([A-Za-z_$][\w$]*)\s*\(")
+TS_NEW_PATTERN = re.compile(r"\bnew\s+([A-Za-z_$][\w$]*)\s*[<(]")
+
+# Sintaxis inequívoca de otros lenguajes cuando el snippet no parsea como TS/TSX.
+# No incluye modificadores validos de TS (public/private/protected/abstract/namespace/enum)
+# para no rechazar metodos de clase pegados sueltos.
+NON_TS_LANGUAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # C/C++ preprocessor y PHP
+    re.compile(r"(?m)^\s*#\s*include\s*[<\"][^>\"\n]+[>\"]|<\?php\b"),
+    # Python
+    re.compile(
+        r"(?m)^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*(?:->[^:\n]+)?:\s*(?:#.*)?$"
+    ),
+    re.compile(r"(?m)^\s*elif\b.*:"),
+    re.compile(r"(?m)^\s*except\b.*:"),
+    re.compile(r"(?m)^\s*from\s+[A-Za-z_][\w.]*\s+import\s+[A-Za-z_*]"),
+    # Go
+    re.compile(r"(?m)^\s*package\s+[A-Za-z_]\w*\s*$"),
+    re.compile(r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*\("),
+    # Rust
+    re.compile(
+        r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+[A-Za-z_]\w*\s*[<(]"
+    ),
+    re.compile(r"\blet\s+mut\s+[A-Za-z_]"),
+    re.compile(r"(?m)^\s*(?:pub\s+)?(?:struct|trait|impl)\b[^{;\n]*\{"),
+    # C / C++
+    re.compile(r"\bstd::[A-Za-z_]\w*"),
+    re.compile(
+        r"(?m)^\s*(?:static\s+|inline\s+|virtual\s+|constexpr\s+)*"
+        r"(?:void|int|long|short|char|float|double|bool|auto|size_t|unsigned|signed)\s+"
+        r"[*&]*[A-Za-z_]\w*\s*\([^;\n]*\)\s*\{"
+    ),
+    # Java / Kotlin
+    re.compile(r"(?m)^\s*public\s+static\s+void\s+"),
+    re.compile(r"\bSystem\.out\.print"),
+    re.compile(r"(?m)^\s*(?:suspend\s+)?fun\s+[A-Za-z_]\w*\s*[<(]"),
+    # Ruby
+    re.compile(r"\bdo\s*\|[^|\n]+\|"),
+    re.compile(
+        r"(?ms)^\s*def\s+[A-Za-z_]\w*(?:\([^)\n]*\))?[ \t]*\r?$.*^\s*end[ \t]*\r?$"
+    ),
+    # SQL
+    re.compile(r"(?ims)^\s*select\b[\s\S]+\bfrom\s+[A-Za-z_`\"\[][\w.]*"),
+)
+
+_TS_PARSERS: tuple | None = None
+
+
+def _ts_parsers():
+    """Carga perezosa de parsers TypeScript y TSX (evita overhead si solo se usa Python)."""
+    global _TS_PARSERS
+    if _TS_PARSERS is None:
+        import tree_sitter_typescript
+        from tree_sitter import Language, Parser
+
+        _TS_PARSERS = (
+            Parser(Language(tree_sitter_typescript.language_typescript())),
+            Parser(Language(tree_sitter_typescript.language_tsx())),
+        )
+    return _TS_PARSERS
+
+
+def _parse_ts_root(source: str):
+    """Parsea con la gramatica TypeScript; si tiene error reintenta con TSX."""
+    ts_parser, tsx_parser = _ts_parsers()
+    encoded = source.encode("utf-8")
+    root = ts_parser.parse(encoded).root_node
+    if root.has_error:
+        tsx_root = tsx_parser.parse(encoded).root_node
+        if not tsx_root.has_error:
+            return tsx_root
+    return root
+
 
 # En una sola pasada saca strings (incluidos los sin cerrar en un paste truncado) y
 # comentarios '#' de Python, para que palabras dentro de docstrings o URLs ('https://...')
@@ -147,14 +283,17 @@ class Tiers:
         return (*self.apis, *self.structures, *self.domain)
 
 
-def looks_like_other_language(snippet: str) -> bool:
-    """Detecta de forma conservadora si un snippet que no parsea como Python es otro lenguaje.
+def looks_like_other_language(snippet: str, language: str = "python") -> bool:
+    """Detecta de forma conservadora si un snippet no corresponde al lenguaje declarado.
 
-    Nunca rechaza Python valido (salvo directivas como `#include <...>` sin codigo Python),
-    y en Python roto ignora strings y comentarios `#` para no dar falsos positivos.
+    Nunca rechaza codigo valido del lenguaje pedido, y cuando falla el parseo
+    ignora strings y comentarios para no dar falsos positivos.
     """
     if not snippet.strip():
         return False
+    normalized = language.strip().lower()
+    if normalized == "typescript":
+        return _looks_like_other_than_typescript(snippet)
     dedented = textwrap.dedent(snippet)
     try:
         tree = ast.parse(dedented)
@@ -166,11 +305,23 @@ def looks_like_other_language(snippet: str) -> bool:
     return not tree.body and bool(PREPROCESSOR_FOREIGN_PATTERN.search(dedented))
 
 
-def extract_tags(snippet: str) -> Tiers:
-    """Los candidatos de un snippet de Python, separados por nivel.
+def _looks_like_other_than_typescript(snippet: str) -> bool:
+    dedented = textwrap.dedent(snippet)
+    root = _parse_ts_root(dedented)
+    if not root.has_error:
+        return False
+    stripped = TS_STRING_OR_COMMENT_PATTERN.sub(" ", dedented)
+    return any(pattern.search(stripped) for pattern in NON_TS_LANGUAGE_PATTERNS)
+
+
+def extract_tags(snippet: str, language: str = "python") -> Tiers:
+    """Los candidatos de un snippet (Python o TypeScript), separados por nivel.
 
     Prefiere el AST y cae al regex cuando el snippet no parsea.
     """
+    normalized = language.strip().lower()
+    if normalized == "typescript":
+        return _extract_typescript_tags(snippet)
     try:
         tree = ast.parse(textwrap.dedent(snippet))
     except (SyntaxError, ValueError):
@@ -322,20 +473,240 @@ def _comment_words(snippet: str) -> list[str]:
     return words
 
 
-def _keep_distinctive(names: Iterable[str], exclude: Container[str] = ()) -> tuple[str, ...]:
+def _extract_typescript_tags(snippet: str) -> Tiers:
+    dedented = textwrap.dedent(snippet)
+    root = _parse_ts_root(dedented)
+    if root.has_error:
+        return _extract_typescript_tags_regex(snippet)
+
+    imports: list[str] = []
+    calls: list[str] = []
+    definitions: list[str] = []
+    comment_words: list[str] = []
+
+    def visit(node) -> None:
+        node_type = node.type
+        if node_type == "comment":
+            comment_words.extend(_ts_comment_words(_node_text(node)))
+            return
+        if node_type == "import_statement":
+            module = _ts_source_module(node)
+            if module:
+                imports.append(module)
+            return
+        if node_type == "export_statement":
+            module = _ts_source_module(node)
+            if module:
+                imports.append(module)
+            for child in node.named_children:
+                if child.type != "string":
+                    visit(child)
+            return
+        if node_type in (
+            "function_declaration",
+            "generator_function_declaration",
+            "class_declaration",
+            "abstract_class_declaration",
+            "method_definition",
+            "interface_declaration",
+            "type_alias_declaration",
+            "enum_declaration",
+        ):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                definitions.append(_node_text(name_node))
+            for child in node.named_children:
+                visit(child)
+            return
+        if node_type in ("variable_declarator", "public_field_definition"):
+            name_node = node.child_by_field_name("name")
+            value_node = node.child_by_field_name("value")
+            if (
+                name_node is not None
+                and value_node is not None
+                and name_node.type in ("identifier", "property_identifier")
+                and value_node.type
+                in ("arrow_function", "function_expression", "generator_function")
+            ):
+                definitions.append(_node_text(name_node))
+            for child in node.named_children:
+                visit(child)
+            return
+        if node_type == "call_expression":
+            func = node.child_by_field_name("function")
+            args = node.child_by_field_name("arguments")
+            if func is not None and func.type == "identifier" and _node_text(func) == "require":
+                module = _ts_require_module(args)
+                if module:
+                    imports.append(module)
+                return
+            if func is not None:
+                visit(func)
+                callee = _ts_callee_name(func)
+                if callee:
+                    calls.append(callee)
+            if args is not None:
+                visit(args)
+            return
+        if node_type == "new_expression":
+            ctor = node.child_by_field_name("constructor")
+            if ctor is not None:
+                visit(ctor)
+                callee = _ts_callee_name(ctor)
+                if callee:
+                    calls.append(callee)
+            args = node.child_by_field_name("arguments")
+            if args is not None:
+                visit(args)
+            return
+        for child in node.named_children:
+            visit(child)
+
+    visit(root)
+
+    # No se emite la palabra literal 'arrow' en structures: en TS el codigo usa '=>'
+    apis = _keep_distinctive(
+        [*imports, *calls],
+        exclude=set(definitions),
+        ignored=TS_IGNORED_IDENTIFIERS,
+    )
+    structures = _keep_distinctive(definitions, ignored=TS_IGNORED_IDENTIFIERS)
+    domain = _keep_distinctive(
+        comment_words,
+        exclude={*apis, *structures},
+        ignored=TS_IGNORED_IDENTIFIERS,
+    )
+    return Tiers(
+        apis=apis,
+        structures=structures,
+        domain=domain,
+        imports=tuple(name for name in apis if name in imports),
+    )
+
+
+def _extract_typescript_tags_regex(snippet: str) -> Tiers:
+    """Fallback de texto suelto para snippets TS/TSX que no parsean."""
+    comments = TS_COMMENT_PATTERN.findall(snippet)
+    # Quitamos strings y comentarios para no leer llamadas o imports falsos adentro de texto
+    code_only = TS_STRING_OR_COMMENT_PATTERN.sub(" ", snippet)
+
+    imports = [
+        module
+        for first, second in TS_IMPORT_PATTERN.findall(snippet)
+        if (module := _normalize_ts_module(first or second))
+    ]
+    definitions = [
+        first or second
+        for first, second in TS_DEFINITION_PATTERN.findall(code_only)
+        if first or second
+    ]
+    new_calls = TS_NEW_PATTERN.findall(code_only)
+    calls = [
+        match.group(2)
+        for match in TS_CALL_PATTERN.finditer(code_only)
+        if match.group(1) is None and match.group(2) != "require"
+    ]
+    # Preserva el orden aproximado de aparicion entre imports, llamadas y new
+    raw_apis = [*imports, *calls, *new_calls]
+    apis = _keep_distinctive(
+        raw_apis,
+        exclude=set(definitions),
+        ignored=TS_IGNORED_IDENTIFIERS,
+    )
+    structures = _keep_distinctive(definitions, ignored=TS_IGNORED_IDENTIFIERS)
+    comment_words: list[str] = []
+    for comment in comments:
+        comment_words.extend(_ts_comment_words(comment))
+    domain = _keep_distinctive(
+        comment_words,
+        exclude={*apis, *structures},
+        ignored=TS_IGNORED_IDENTIFIERS,
+    )
+    return Tiers(
+        apis=apis,
+        structures=structures,
+        domain=domain,
+        imports=tuple(name for name in apis if name in imports),
+        is_fallback=True,
+    )
+
+
+def _ts_source_module(node) -> str:
+    source = node.child_by_field_name("source")
+    if source is None:
+        return ""
+    return _normalize_ts_module(_node_text(source))
+
+
+def _ts_require_module(args) -> str:
+    if args is None or args.named_child_count != 1:
+        return ""
+    arg = args.named_children[0]
+    if arg.type != "string":
+        return ""
+    return _normalize_ts_module(_node_text(arg))
+
+
+def _normalize_ts_module(raw: str) -> str:
+    cleaned = raw.strip().strip("'\"`")
+    if not cleaned or cleaned in (".", "..") or cleaned.startswith(("./", "../", "/")):
+        return ""
+    if cleaned.startswith("node:"):
+        cleaned = cleaned[len("node:") :]
+    if cleaned.startswith("@"):
+        parts = cleaned.split("/")
+        return "/".join(parts[:2]) if len(parts) >= 2 else cleaned
+    return cleaned.split("/")[0]
+
+
+def _ts_callee_name(node) -> str:
+    if node.type in ("identifier", "property_identifier", "type_identifier"):
+        return _node_text(node)
+    if node.type == "member_expression":
+        prop = node.child_by_field_name("property")
+        if prop is not None and prop.type in ("property_identifier", "identifier"):
+            return _node_text(prop)
+    if node.type == "generic_type":
+        name = node.child_by_field_name("name")
+        if name is not None:
+            return _node_text(name)
+    return ""
+
+
+def _ts_comment_words(raw: str) -> list[str]:
+    if TS_COMMENT_DIRECTIVE_PATTERN.match(raw):
+        return []
+    cleaned = TS_JSDOC_TAG_PATTERN.sub(" ", raw)
+    found = [
+        word
+        for word in DOMAIN_WORD_PATTERN.findall(cleaned)
+        if word.lower() not in COMMENT_MARKERS
+    ]
+    return [word.lower() for word in found[:DOMAIN_WORDS_PER_DOCSTRING]]
+
+
+def _node_text(node) -> str:
+    return (node.text or b"").decode("utf-8", errors="replace")
+
+
+def _keep_distinctive(
+    names: Iterable[str],
+    exclude: Container[str] = (),
+    ignored: Container[str] = IGNORED_IDENTIFIERS,
+) -> tuple[str, ...]:
     """Sin repetidos ni genericos, conservando el orden de aparicion."""
     kept = (
         name
         for name in names
-        if _is_distinctive(name) and name not in exclude
+        if _is_distinctive(name, ignored=ignored) and name not in exclude
     )
     return tuple(dict.fromkeys(kept))
 
 
-def _is_distinctive(name: str) -> bool:
+def _is_distinctive(name: str, ignored: Container[str] = IGNORED_IDENTIFIERS) -> bool:
     is_dunder = name.startswith("__") and name.endswith("__")
     return (
         len(name) >= MIN_TAG_LENGTH
         and not is_dunder
-        and name not in IGNORED_IDENTIFIERS
+        and name not in ignored
     )
