@@ -1,0 +1,100 @@
+#@@ ORIGINAL | referencia: ordenar un Record<string, number> por valor
+function sortRecord(record: Record<string, number>): Record<string, number> {
+  // Sort record entries by numeric value ascending
+  const ordered = Object.entries(record).sort((a, b) => a[1] - b[1]);
+  return Object.fromEntries(ordered);
+}
+
+#@@ NIVEL 1 | clon casi identico: solo cambian los nombres (Type-2)
+function orderMapping(data: Record<string, number>): Record<string, number> {
+  // Order mapping entries by value
+  const pairs = Object.entries(data).sort((left, right) => left[1] - right[1]);
+  return Object.fromEntries(pairs);
+}
+
+#@@ NIVEL 2 | misma funcionalidad, sintaxis distinta (arrow export + desc + loop)
+export const rankByValue = (scores: Record<string, number>): Record<string, number> => {
+  const ordered = Object.entries(scores).sort(([, a], [, b]) => b - a);
+  const result: Record<string, number> = {};
+  for (const [key, value] of ordered) {
+    result[key] = value;
+  }
+  return result;
+};
+
+#@@ NIVEL 3 | misma funcionalidad, algoritmo distinto (seleccion manual, sin .sort)
+function manualValueSort(input: Record<string, number>): Record<string, number> {
+  const remaining: Record<string, number> = { ...input };
+  const result: Record<string, number> = {};
+  while (Object.keys(remaining).length > 0) {
+    let minKey: string | null = null;
+    for (const key of Object.keys(remaining)) {
+      if (minKey === null || remaining[key] < remaining[minKey]) {
+        minKey = key;
+      }
+    }
+    if (minKey === null) break;
+    result[minKey] = remaining[minKey];
+    delete remaining[minKey];
+  }
+  return result;
+}
+
+#@@ NIVEL 4 | misma estructura, distinto criterio (ordena por CLAVE)
+function sortRecordByKey(record: Record<string, number>): Record<string, number> {
+  const ordered = Object.entries(record).sort(([a], [b]) => a.localeCompare(b));
+  return Object.fromEntries(ordered);
+}
+
+#@@ NIVEL 5 | ordenar, pero otra estructura de datos (array de objetos por campo)
+function sortItemsByField<T extends Record<string, number>>(items: T[], field: keyof T): T[] {
+  return [...items].sort((a, b) => a[field] - b[field]);
+}
+
+#@@ NIVEL 6 | opera sobre Record, sin ordenar (filtrar por valor)
+function filterByValue(record: Record<string, number>, threshold: number): Record<string, number> {
+  return Object.fromEntries(Object.entries(record).filter(([, value]) => value > threshold));
+}
+
+#@@ NIVEL 7 | opera sobre Record, sin ordenar (invertir clave/valor)
+function invertRecord(record: Record<string, string>): Record<string, string> {
+  const inverted: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) {
+    inverted[value] = key;
+  }
+  return inverted;
+}
+
+#@@ NIVEL 8 | manipulacion de strings, sin relacion con Records
+function reverseWords(text: string): string {
+  return text.split(/\s+/).reverse().join(" ");
+}
+
+#@@ NIVEL 9 | I/O de archivos, sin relacion
+import { readFileSync } from "node:fs";
+
+function readNonEmptyLines(path: string): string[] {
+  return readFileSync(path, "utf-8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+#@@ NIVEL 10 | totalmente distinto: red / HTTP
+async function fetchJson<T>(url: string, timeoutMs = 10_000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return (await response.json()) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+#@@ NIVEL 11 | totalmente distinto: matematica recursiva
+function factorial(n: number): number {
+  if (n <= 1) return 1;
+  return n * factorial(n - 1);
+}
